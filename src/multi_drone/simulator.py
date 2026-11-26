@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from .commands import MODE_PARAMS
 from .connection import Transport
+from .frames import EARTH_RADIUS_M, FrameTransform, wrap_angle
 from .models import Packet, Target, Vec3
 from .parameters import decode_parameter, encode_parameter
 from .telemetry_rates import STREAMS
@@ -22,7 +23,11 @@ class SimDrone:
     mode: str = "HOLD"
     landed: int = 1
     velocity: Vec3 = field(default_factory=lambda: Vec3(0, 0, 0))
+    yaw: float = 0.0
+    frame_origin: Vec3 = field(default_factory=lambda: Vec3(0.0, 0.0, 0.0))
+    frame_yaw_bias: float = 0.0
     target: Target | None = None
+    thrust: float | None = None
     last_setpoint: float = 0
     stream_started: float | None = None
     dropped: bool = False
@@ -93,11 +98,19 @@ class SimTransport(Transport):
             if drone.armed and drone.target is not None:
                 if drone.target.position is not None:
                     delta = drone.target.position-drone.position
-                    speed = min(1.5, delta.norm()/max(dt, 0.001))
+                    max_v = max(1.5, self.config.max_speed)
+                    speed = min(max_v, delta.norm()/max(dt, 0.001))
                     drone.velocity = delta.scale(speed/delta.norm()) if delta.norm() else Vec3(0, 0, 0)
-                else:
+                elif drone.target.velocity is not None:
                     drone.velocity = drone.target.velocity
+                elif drone.target.thrust is not None:
+                    vz = -(drone.target.thrust - 0.5) * 2.0
+                    drone.velocity = Vec3(0.0, 0.0, vz)
                 drone.position = drone.position+drone.velocity.scale(dt)
+                if drone.target.yaw is not None:
+                    drone.yaw = wrap_angle(drone.target.yaw)
+                if drone.target.position is None and drone.target.velocity is None and drone.position.z > 0:
+                    drone.position = Vec3(drone.position.x, drone.position.y, 0.0)
                 if drone.mode == "TAKEOFF" and (drone.target.position-drone.position).norm() < 0.05:
                     drone.mode, drone.target, drone.landed = "HOLD", None, 2
                 if drone.mode in ("LAND", "RTL") and drone.position.z >= -0.05:
@@ -108,17 +121,27 @@ class SimTransport(Transport):
         for drone in self.drones.values():
             if not drone.frozen:
                 stamp = int((now-self.started)*1000)
-                p, v = drone.position, drone.velocity
+                tf = FrameTransform(drone.frame_origin, drone.frame_yaw_bias)
+                p = tf.to_local_position(drone.position)
+                v = tf.to_local_velocity(drone.velocity)
+                yaw_local = tf.to_local_yaw(drone.yaw)
                 self._emit(drone, "LOCAL_POSITION_NED", time_boot_ms=stamp, x=p.x, y=p.y, z=p.z, vx=v.x, vy=v.y, vz=v.z)
-                self._emit(drone, "ATTITUDE", time_boot_ms=stamp, roll=0., pitch=0., yaw=0., rollspeed=0., pitchspeed=0., yawspeed=0.)
-                self._emit(drone, "VFR_HUD", groundspeed=math.hypot(v.x, v.y), climb=-v.z, throttle=50 if drone.armed else 0)
+                self._emit(drone, "ATTITUDE", time_boot_ms=stamp, roll=0., pitch=0., yaw=yaw_local, rollspeed=0., pitchspeed=0., yawspeed=0.)
+                throttle = int(round(drone.target.thrust * 100)) if (drone.armed and drone.target and drone.target.thrust is not None) else (50 if drone.armed else 0)
+                self._emit(drone, "VFR_HUD", groundspeed=math.hypot(v.x, v.y), climb=-v.z, throttle=throttle)
                 target = drone.target
-                if target:
-                    pos, vel = target.position, target.velocity
+                if target and (target.position is not None or target.velocity is not None):
+                    local_target = tf.target_to_local(target)
+                    pos, vel = local_target.position, local_target.velocity
+                    mask = 0 if (pos and vel) else (56 if pos else 7)
                     self._emit(drone, "POSITION_TARGET_LOCAL_NED", time_boot_ms=stamp, coordinate_frame=1,
-                               type_mask=56 if pos else 7, x=pos.x if pos else 0., y=pos.y if pos else 0., z=pos.z if pos else 0.,
+                               type_mask=mask, x=pos.x if pos else 0., y=pos.y if pos else 0., z=pos.z if pos else 0.,
                                vx=vel.x if vel else 0., vy=vel.y if vel else 0., vz=vel.z if vel else 0.)
+        base_lat, base_lon = 10.7765, 106.7000
+        cos_lat = math.cos(math.radians(base_lat))
         for drone in self.drones.values():
+            lat = int(round((base_lat + math.degrees(drone.position.x / EARTH_RADIUS_M)) * 1e7))
+            lon = int(round((base_lon + math.degrees(drone.position.y / (EARTH_RADIUS_M * cos_lat))) * 1e7))
             self._heartbeat(drone)
             self._emit(drone, "SYS_STATUS", onboard_control_sensors_present=0,
                        onboard_control_sensors_enabled=0, onboard_control_sensors_health=0)
@@ -128,11 +151,11 @@ class SimTransport(Transport):
                        battery_remaining=90, current_consumed=100, temperature=2500, time_remaining=600, charge_state=1)
             self._emit(drone, "ESTIMATOR_STATUS", flags=63, vel_ratio=0.1, pos_horiz_ratio=0.1, pos_vert_ratio=0.1,
                        mag_ratio=0.1, pos_horiz_accuracy=0.05, pos_vert_accuracy=0.05)
-            self._emit(drone, "GPS_RAW_INT", lat=107765000, lon=1067000000, eph=80, epv=120, fix_type=6, satellites_visible=18)
+            self._emit(drone, "GPS_RAW_INT", lat=lat, lon=lon, eph=80, epv=120, fix_type=6, satellites_visible=18)
             self._emit(drone, "ALTITUDE", altitude_amsl=10-drone.position.z,
                        altitude_relative=-drone.position.z)
-            self._emit(drone, "GLOBAL_POSITION_INT", time_boot_ms=int((now-self.started)*1000), lat=107765000,
-                       lon=1067000000, alt=int((10-drone.position.z)*1000), relative_alt=int(-drone.position.z*1000),
+            self._emit(drone, "GLOBAL_POSITION_INT", time_boot_ms=int((now-self.started)*1000), lat=lat,
+                       lon=lon, alt=int((10-drone.position.z)*1000), relative_alt=int(-drone.position.z*1000),
                        vx=int(drone.velocity.x*100), vy=int(drone.velocity.y*100), vz=int(drone.velocity.z*100))
 
     def _heartbeat(self, drone, force=False):
@@ -197,7 +220,15 @@ class SimTransport(Transport):
                 drone.stream_started = now
             drone.last_setpoint = now
             if drone.mode == "OFFBOARD":
-                drone.target = target
+                tf = FrameTransform(drone.frame_origin, drone.frame_yaw_bias)
+                drone.target = Target(
+                    target.system_id,
+                    position=tf.to_common_position(target.position) if target.position is not None else None,
+                    velocity=tf.to_common_velocity(target.velocity) if target.velocity is not None else None,
+                    yaw=tf.to_common_yaw(target.yaw) if target.yaw is not None else None,
+                    thrust=target.thrust,
+                )
+                drone.thrust = target.thrust
 
     def parameter(self, system_id, component_id, operation, name="", value=0, param_type=9):
         with self.lock:
@@ -218,12 +249,22 @@ class SimTransport(Transport):
                 if drone.mode == "OFFBOARD":
                     raise ValueError("Use formation stop before manually moving a follower")
                 drone.target = Target(system_id, Vec3.parse(values))
+            elif operation == "bias":
+                if len(values) not in (1, 4):
+                    raise ValueError("Usage: sim bias ID YAW_DEG [OX OY OZ]")
+                drone.frame_yaw_bias = wrap_angle(math.radians(float(values[0])))
+                if len(values) == 4:
+                    drone.frame_origin = Vec3.parse([float(v) for v in values[1:4]])
+            elif operation == "yaw":
+                if len(values) != 1:
+                    raise ValueError("Usage: sim yaw ID YAW_DEG")
+                drone.yaw = wrap_angle(math.radians(float(values[0])))
             elif operation in ("drop", "freeze", "reject"):
                 if values not in (["on"], ["off"]):
                     raise ValueError("Expected on or off")
                 setattr(drone, {"drop": "dropped", "freeze": "frozen", "reject": "reject_commands"}[operation], values == ["on"])
             else:
-                raise ValueError("sim move|drop|freeze|reject ID ...")
+                raise ValueError("sim move|bias|yaw|drop|freeze|reject ID ...")
 
     def close(self):
         self.closed = True

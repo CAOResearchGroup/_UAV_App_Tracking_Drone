@@ -8,12 +8,14 @@ from .algorithm_runtime import AlgorithmRunner
 from .commands import CommandService, MODE_PARAMS
 from .connection import MavlinkTransport
 from .formation import Coordinator
+from .frames import FrameCalibrator
 from .logger import EventLog
-from .models import Registry
+from .models import Registry, Target, Vec3
 from .notifications import add_notification
 from .parameters import ParameterService, decode_parameter, encode_parameter
 from .plotting import PlotService
 from .safety import Safety, SafetyError
+from .setpoints import SetpointController
 from .simulator import SimTransport
 from .telemetry import Telemetry
 from .telemetry_rates import TelemetryRates
@@ -25,7 +27,7 @@ class App:
         self.logger = EventLog(log_dir)
         self.runner = AlgorithmRunner()
         self.safety = Safety(config)
-        self.transport = self.coordinator = self.commands = self.parameters = None
+        self.transport = self.coordinator = self.setpoints = self.calibrator = self.commands = self.parameters = None
         self.registry = Registry()
         self.telemetry_rates = TelemetryRates()
         self.stop_event = threading.Event()
@@ -44,7 +46,9 @@ class App:
         self.telemetry_rates = TelemetryRates()
         self.commands = CommandService(new_transport, self.logger, self.config.source_system)
         self.parameters = ParameterService(new_transport, self.logger)
-        self.coordinator = Coordinator(self.config, self.registry, self.safety, self.commands, new_transport, self.runner, self.logger)
+        self.calibrator = FrameCalibrator(self.config, self.registry, self.logger)
+        self.setpoints = SetpointController(self.config, self.registry, self.safety, self.commands, new_transport, self.logger)
+        self.coordinator = Coordinator(self.config, self.registry, self.safety, self.commands, new_transport, self.runner, self.logger, on_start=self.setpoints.release)
         self.stop_event = threading.Event()
         self.last_error = None
         self._discovered = set()
@@ -96,6 +100,8 @@ class App:
             start = time.monotonic()
             if self.coordinator:
                 self.coordinator.tick(start)
+            if self.setpoints:
+                self.setpoints.tick(start)
             self.stop_event.wait(max(0, period-(time.monotonic()-start)))
 
     @staticmethod
@@ -141,11 +147,42 @@ class App:
             raise ValueError("Targets must be distinct")
         return ids
 
+    def send_setpoints(self, targets: dict[int, Target]) -> dict:
+        if self.transport is None or self.setpoints is None:
+            raise RuntimeError("Not connected")
+        if self.coordinator and self.coordinator.phase != "idle" and (set(targets) & set(self.coordinator.follower_ids)):
+            self.coordinator.stop("Direct setpoint command overrides formation", skip_ids=list(targets))
+        return self.setpoints.send(targets)
+
+    def send_fleet_setpoint(self, position: Vec3, *, arrival_time: float | None = None, thrust: float | None = None, yaw: float | None = None) -> dict:
+        if self.transport is None:
+            raise RuntimeError("Not connected")
+        targets = {}
+        for drone in self.config.drones:
+            pos = position if drone.role == "leader" else position + drone.offset
+            targets[drone.system_id] = Target(
+                drone.system_id,
+                position=pos,
+                yaw=yaw,
+                thrust=thrust,
+                arrival_time=arrival_time,
+            )
+        return self.send_setpoints(targets)
+
+    def calibrate(self, *, mode: str = "offset", duration: float = 1.5, d_init: dict[int, Vec3] | None = None, ids: list[int] | None = None) -> dict:
+        if self.transport is None or self.calibrator is None:
+            raise RuntimeError("Not connected")
+        if (self.coordinator and self.coordinator.phase != "idle") or (self.setpoints and self.setpoints.jobs):
+            raise RuntimeError("Stop formation and direct setpoints before calibrating")
+        return self.calibrator.calibrate(mode=mode, duration=duration, d_init=d_init, ids=ids)
+
     def command(self, action, ids, altitude=3):
         if self.transport is None:
             raise RuntimeError("Not connected")
         if self.coordinator.phase != "idle" and set(ids) & set(self.coordinator.follower_ids):
             self.coordinator.stop("Operator command overrides formation", skip_ids=ids)
+        if self.setpoints:
+            self.setpoints.stop(ids=ids, reason="Operator command overrides setpoint", skip_ids=ids)
         states, now = self.registry.snapshot(), time.monotonic()
         futures, results, sent_at = {}, [], {}
         for n in ids:
@@ -256,6 +293,8 @@ class App:
     def disconnect(self):
         if self.coordinator:
             self.coordinator.stop("Disconnect/shutdown")
+        if self.setpoints:
+            self.setpoints.stop(reason="Disconnect/shutdown")
         self.stop_event.set()
         for thread in self.threads:
             thread.join(timeout=2)

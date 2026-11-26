@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import math
 import multiprocessing
 import sys
 import traceback
@@ -86,14 +87,20 @@ class AlgorithmRunner:
             raise ValueError("Algorithm must return exactly the configured follower IDs")
         targets = {}
         for key, value in result.items():
-            if not isinstance(value, dict) or set(value) - {"position", "velocity", "yaw"}:
-                raise ValueError("Target fields: position OR velocity, optional yaw")
+            if not isinstance(value, dict) or set(value) - {"position", "velocity", "yaw", "thrust", "arrival_time"}:
+                raise ValueError("Target fields: position/velocity/thrust, optional yaw and arrival_time")
             position = Vec3.parse(value["position"]) if "position" in value else None
             velocity = Vec3.parse(value["velocity"]) if "velocity" in value else None
             yaw = value.get("yaw")
-            if yaw is not None and (isinstance(yaw, bool) or not isinstance(yaw, (int, float))):
-                raise ValueError("Yaw must be a number in radians")
-            targets[int(key)] = Target(int(key), position, velocity, yaw)
+            if yaw is not None and (isinstance(yaw, bool) or not isinstance(yaw, (int, float)) or not math.isfinite(yaw)):
+                raise ValueError("Yaw must be a finite number in radians")
+            thrust = value.get("thrust")
+            if thrust is not None and (isinstance(thrust, bool) or not isinstance(thrust, (int, float)) or not math.isfinite(thrust)):
+                raise ValueError("Thrust must be a finite number in [0.0, 1.0]")
+            arrival_time = value.get("arrival_time")
+            if arrival_time is not None and (isinstance(arrival_time, bool) or not isinstance(arrival_time, (int, float)) or not math.isfinite(arrival_time)):
+                raise ValueError("arrival_time must be a finite positive number")
+            targets[int(key)] = Target(int(key), position, velocity, yaw, thrust=thrust, arrival_time=arrival_time)
         return targets
 
     def close(self):

@@ -20,21 +20,43 @@ class Safety:
         if state.autopilot != 12:
             raise SafetyError("Only PX4 autopilots supported by this adapter")
 
-    def common_position(self, state):
-        origin = self.config.drone(state.system_id).origin
-        if origin is None or state.position is None:
-            raise SafetyError(f"Drone {state.system_id}: local origin/position not configured")
-        return origin + state.position
+    def transform(self, system_id: int):
+        from .frames import FrameTransform
 
-    def ready(self, state, now, airborne=True):
+        drone = self.config.drone(system_id)
+        if drone.origin is None:
+            raise SafetyError(f"Drone {system_id}: local origin/position not configured")
+        return FrameTransform(drone.origin, drone.yaw_offset)
+
+    def common_position(self, state):
+        if state.position is None:
+            raise SafetyError(f"Drone {state.system_id}: local origin/position not configured")
+        return self.transform(state.system_id).to_common_position(state.position)
+
+    def common_velocity(self, state) -> Vec3 | None:
+        from .frames import rotate_z
+
+        if state.velocity is None:
+            return None
+        return rotate_z(state.velocity, self.config.drone(state.system_id).yaw_offset)
+
+    def common_yaw(self, state) -> float | None:
+        from .frames import wrap_angle
+
+        if state.yaw is None:
+            return None
+        return wrap_angle(state.yaw + self.config.drone(state.system_id).yaw_offset)
+
+    def ready(self, state, now, airborne=True, require_position=True):
         self.connected(state, now)
-        if state.position_at is None or now-state.position_at > self.config.state_timeout:
+        if require_position and (state.position_at is None or now-state.position_at > self.config.state_timeout):
             raise SafetyError(f"Drone {state.system_id}: stale/missing position")
         if not state.armed:
             raise SafetyError(f"Drone {state.system_id}: not armed")
         if airborne and (state.landed != 2 or state.landed_at is None or now-state.landed_at > self.config.health_timeout):
             raise SafetyError(f"Drone {state.system_id}: not confirmed airborne")
-        for key in ("goodAttitudeEsimate", "goodHorizPosRelEstimate"):
+        estimator_keys = ("goodAttitudeEsimate", "goodHorizPosRelEstimate") if require_position else ("goodAttitudeEsimate",)
+        for key in estimator_keys:
             sample = state.facts["estimatorStatus."+key]
             if sample.value is not True or sample.received_at is None or now-sample.received_at > self.config.health_timeout:
                 raise SafetyError(f"Drone {state.system_id}: estimator {key} unavailable/unhealthy")
@@ -46,7 +68,8 @@ class Safety:
             raise SafetyError(f"Drone {state.system_id}: battery status unavailable/stale")
         if battery.value < self.config.min_battery or state.value("battery.chargeState") in (3, 4, 5, 6):
             raise SafetyError(f"Drone {state.system_id}: battery low/critical")
-        self.common_position(state)
+        if require_position:
+            self.common_position(state)
 
     def fleet(self, states, ids, now):
         if not self.config.frame_confirmed:
@@ -69,16 +92,21 @@ class Safety:
             if (pa-pb).norm() < self.config.min_separation:
                 raise SafetyError(f"Separation below limit: drones {a} and {b}")
 
-    def targets(self, targets: dict[int, Target], states, leader_id, dt):
-        positions = {leader_id: self.common_position(states[leader_id])}
+    def targets(self, targets: dict[int, Target], states, leader_id: int | None = None, dt: float = 0.05):
+        positions = {}
+        if leader_id is not None and leader_id not in targets and leader_id in states:
+            positions[leader_id] = self.common_position(states[leader_id])
         for system_id, target in targets.items():
-            current = self.common_position(states[system_id])
             if target.position is not None:
+                current = self.common_position(states[system_id])
                 self.bounds(target.position)
                 if (target.position-current).norm() > self.config.max_tracking_error:
                     raise SafetyError(f"Drone {system_id}: target too far from actual position")
+                if target.velocity is not None and target.velocity.norm() > self.config.max_speed + 1e-6:
+                    raise SafetyError("Feedforward velocity exceeds max_speed")
                 positions[system_id] = target.position
-            else:
+            elif target.velocity is not None:
+                current = self.common_position(states[system_id])
                 for name in ("goodHorizVelEstimate", "goodVertVelEstimate"):
                     sample = states[system_id].facts["estimatorStatus."+name]
                     now = time.monotonic()
@@ -88,4 +116,6 @@ class Safety:
                     raise SafetyError("Velocity target exceeds max_speed")
                 positions[system_id] = current+target.velocity.scale(dt)
                 self.bounds(positions[system_id])
+            elif states[system_id].position is not None and self.config.drone(system_id).origin is not None:
+                positions[system_id] = self.common_position(states[system_id])
         self.separation(positions)

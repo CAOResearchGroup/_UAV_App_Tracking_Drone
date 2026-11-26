@@ -132,12 +132,23 @@ class Packet:
 @dataclass(frozen=True)
 class Target:
     system_id: int
-    position: Vec3 | None = None  # Common NED in coordinator; converted on send.
+    position: Vec3 | None = None  # Common NED in coordinator/setpoints; converted on send.
     velocity: Vec3 | None = None
     yaw: float | None = None
+    thrust: float | None = None  # Normalized collective thrust 0.0..1.0
+    arrival_time: float | None = None  # Desired duration in seconds (> 0) to reach position
 
     def __post_init__(self):
-        if (self.position is None) == (self.velocity is None):
-            raise ValueError("Target must specify exactly one of position or velocity")
-        if self.yaw is not None and not math.isfinite(self.yaw):
+        if self.position is None and self.velocity is None and self.thrust is None:
+            raise ValueError("Target must specify position, velocity, or thrust")
+        if self.velocity is not None and self.thrust is not None and self.position is None:
+            raise ValueError("Cannot specify velocity and thrust without position")
+        if self.yaw is not None and (isinstance(self.yaw, bool) or not isinstance(self.yaw, (int, float)) or not math.isfinite(self.yaw)):
             raise ValueError("Yaw must be finite")
+        if self.thrust is not None and (isinstance(self.thrust, bool) or not isinstance(self.thrust, (int, float)) or not math.isfinite(self.thrust) or not 0.0 <= self.thrust <= 1.0):
+            raise ValueError("Thrust must be in [0.0, 1.0]")
+        if self.arrival_time is not None:
+            if isinstance(self.arrival_time, bool) or not isinstance(self.arrival_time, (int, float)) or not math.isfinite(self.arrival_time) or self.arrival_time <= 0:
+                raise ValueError("arrival_time must be positive and finite")
+            if self.position is None:
+                raise ValueError("arrival_time requires a position target")

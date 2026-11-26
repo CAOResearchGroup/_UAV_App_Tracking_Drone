@@ -1,3 +1,4 @@
+import gc
 import importlib.util
 import math
 import os
@@ -129,7 +130,27 @@ class PlotWindowTests(unittest.TestCase):
         self.frames = queue.Queue()
         self.window = PlotWindow(self.frames, threading.Event())
         self.window.timer.stop()
-        self.addCleanup(self.window.close)
+        self.addCleanup(self._cleanup_window)
+
+    def _cleanup_window(self):
+        window = getattr(self, "window", None)
+        if window is not None:
+            window.close()
+            window.deleteLater()
+            self.window = None
+        self.qt.sendPostedEvents(None, 0)
+        self.qt.processEvents()
+        gc.collect()
+        self.qt.sendPostedEvents(None, 0)
+        self.qt.processEvents()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.qt.sendPostedEvents(None, 0)
+        cls.qt.processEvents()
+        gc.collect()
+        cls.qt.sendPostedEvents(None, 0)
+        cls.qt.processEvents()
 
     def test_notification_panel_filters_and_updates_while_plot_is_paused(self):
         now = time.monotonic()

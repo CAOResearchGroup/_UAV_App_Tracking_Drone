@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import asdict
 
 from .commands import MODE_PARAMS
+from .frames import FrameTransform, wrap_angle
 from .models import Target, Vec3
 from .safety import SafetyError
 
 
 class Coordinator:
-    def __init__(self, config, registry, safety, commands, transport, runner, logger):
+    def __init__(self, config, registry, safety, commands, transport, runner, logger, on_start=None):
         self.config, self.registry, self.safety = config, registry, safety
         self.commands, self.transport, self.runner, self.logger = commands, transport, runner, logger
+        self._on_start = on_start
         self.lock = threading.RLock()
         self.leader_id = config.leader_id
         self.follower_ids = [d.system_id for d in config.followers]
@@ -23,6 +26,9 @@ class Coordinator:
         self.mode_futures = {}
         self.switch_at = None
         self.iterations = 0
+        self.arrival_time: float | None = None
+        self.match_leader_yaw: bool = False
+        self._trajectories: dict[int, tuple[Vec3, Vec3, float, float]] = {}
 
     def configure(self, leader_id, follower_ids):
         with self.lock:
@@ -38,14 +44,33 @@ class Coordinator:
         if self.phase != "idle":
             raise RuntimeError("Stop formation before changing configuration/algorithm")
 
+    def set_arrival_time(self, seconds: float | None):
+        with self.lock:
+            self.require_idle()
+            if seconds is not None:
+                if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+                    raise ValueError("arrival_time must be positive and finite")
+                seconds = float(seconds)
+            self.arrival_time = seconds
+
+    def set_match_leader_yaw(self, enabled: bool):
+        with self.lock:
+            self.require_idle()
+            if type(enabled) is not bool:
+                raise ValueError("match_leader_yaw must be a bool")
+            self.match_leader_yaw = enabled
+
     def start(self):
         with self.lock:
             self.require_idle()
             if not self.follower_ids:
                 raise ValueError("At least one follower is required")
+            if self._on_start:
+                self._on_start(self.follower_ids)
             now, states = time.monotonic(), self.registry.snapshot()
             self.safety.fleet(states, [self.leader_id, *self.follower_ids], now)
             self.last_targets = {n: Target(n, self.safety.common_position(states[n])) for n in self.follower_ids}
+            self._trajectories.clear()
             self.phase, self.reason = "priming", None
             self.started = self.last_tick = now
             self.switch_at, self.mode_futures = None, {}
@@ -72,7 +97,7 @@ class Coordinator:
                     context = self._context(states, dt, now)
                     desired = self.runner.step(context, self.config.algorithm_timeout)
                     self.safety.targets(desired, states, self.leader_id, dt)
-                    targets = self._slew(desired, states, dt)
+                    targets = self._slew(desired, states, dt, now)
                     self.safety.targets(targets, states, self.leader_id, dt)
                 else:
                     targets = self.last_targets
@@ -100,29 +125,62 @@ class Coordinator:
     def _context(self, states, dt, now):
         def describe(n):
             state = states[n]
+            velocity = self.safety.common_velocity(state)
+            yaw = self.safety.common_yaw(state)
             return {"id": n, "position": list(self.safety.common_position(state)),
-                    "velocity": list(state.velocity) if state.velocity is not None else None,
-                    "yaw": state.yaw, "state_age": now-state.position_at}
+                    "velocity": list(velocity) if velocity is not None else None,
+                    "yaw": yaw, "state_age": now-state.position_at}
         return {"dt": dt, "elapsed": now-self.started, "leader": describe(self.leader_id),
                 "followers": [{**describe(n), "offset": list(self.config.drone(n).offset)} for n in self.follower_ids]}
 
-    def _slew(self, desired, states, dt):
+    def _slew(self, desired, states, dt, now=None):
+        now = time.monotonic() if now is None else now
+        leader_yaw = self.safety.common_yaw(states[self.leader_id]) if self.match_leader_yaw else None
         result = {}
         for n, target in desired.items():
+            effective_yaw = target.yaw if target.yaw is not None else leader_yaw
             if target.position is None:
-                result[n] = target
+                self._trajectories.pop(n, None)
+                if effective_yaw != target.yaw:
+                    result[n] = Target(n, velocity=target.velocity, yaw=effective_yaw, thrust=target.thrust)
+                else:
+                    result[n] = target
                 continue
-            previous = self.last_targets.get(n)
-            start = previous.position if previous and previous.position is not None else self.safety.common_position(states[n])
-            delta = target.position-start
-            distance = delta.norm()
-            position = start+delta.scale(min(1., self.config.max_speed*dt/distance)) if distance else start
-            result[n] = Target(n, position, yaw=target.yaw)
+            duration = target.arrival_time if target.arrival_time is not None else self.arrival_time
+            if duration is not None:
+                traj = self._trajectories.get(n)
+                if traj is None or (traj[1] - target.position).norm() > 1e-4 or traj[3] != duration:
+                    previous = self.last_targets.get(n)
+                    start = previous.position if previous and previous.position is not None else self.safety.common_position(states[n])
+                    dist = (target.position - start).norm()
+                    if dist / duration > self.config.max_speed + 1e-6:
+                        raise SafetyError(f"Drone {n}: arrival_time {duration:.2f}s exceeds max_speed")
+                    traj = (start, target.position, now, duration)
+                    self._trajectories[n] = traj
+                start, goal, started, dur = traj
+                frac = min(1.0, max(0.0, (now - started) / dur))
+                pos = start + (goal - start).scale(frac)
+                vel = (goal - start).scale(1.0 / dur) if frac < 1.0 else Vec3(0.0, 0.0, 0.0)
+                if vel.norm() > self.config.max_speed:
+                    vel = vel.scale(self.config.max_speed / vel.norm())
+                result[n] = Target(n, position=pos, velocity=vel, yaw=effective_yaw, thrust=target.thrust)
+            else:
+                self._trajectories.pop(n, None)
+                previous = self.last_targets.get(n)
+                start = previous.position if previous and previous.position is not None else self.safety.common_position(states[n])
+                delta = target.position-start
+                distance = delta.norm()
+                position = start+delta.scale(min(1., self.config.max_speed*dt/distance)) if distance else start
+                result[n] = Target(n, position, yaw=effective_yaw, thrust=target.thrust)
         return result
 
     def _send(self, target, state):
-        origin = self.config.drone(target.system_id).origin
-        local = Target(target.system_id, target.position-origin if target.position is not None else None, target.velocity, target.yaw)
+        drone = self.config.drone(target.system_id)
+        if drone.origin is not None:
+            local = FrameTransform(drone.origin, drone.yaw_offset).target_to_local(target)
+        else:
+            local_yaw = wrap_angle(target.yaw - drone.yaw_offset) if target.yaw is not None else None
+            local = Target(target.system_id, None, None, local_yaw, thrust=target.thrust)
         self.transport.setpoint(local, state.component_id)
         self.logger.write("setpoint", target=target.system_id, common=asdict(target), local=asdict(local))
 
@@ -130,6 +188,7 @@ class Coordinator:
         with self.lock:
             was_running = self.phase != "idle"
             self.phase, self.reason = "idle", reason
+            self._trajectories.clear()
             if was_running:
                 self.logger.write("formation_stopped", reason=reason)
                 states, now = self.registry.snapshot(), time.monotonic()
@@ -154,4 +213,5 @@ class Coordinator:
                     error = target.position-self.safety.common_position(state)
                     errors[str(n)] = {"xyz": list(error), "norm": error.norm(), "state_age": state.age(state.position_at, now)}
             return {"phase": self.phase, "reason": self.reason, "leader": self.leader_id, "followers": self.follower_ids,
-                    "algorithm": self.runner.path or "builtin-offset", "iterations": self.iterations, "tracking_error": errors}
+                    "algorithm": self.runner.path or "builtin-offset", "iterations": self.iterations,
+                    "arrival_time": self.arrival_time, "match_leader_yaw": self.match_leader_yaw, "tracking_error": errors}

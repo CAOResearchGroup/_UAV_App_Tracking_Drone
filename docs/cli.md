@@ -102,13 +102,50 @@ Leader và follower được operator đưa vào trạng thái armed/in-air trư
 formation setup 1 2 3
 formation offset 2 -3 -2 0
 formation offset 3 -3 2 0
+formation time 4
 formation start
 formation wait 5
 formation status
 formation stop
 ```
 
-Vòng đời: `idle → priming → switching → active`. Khi priming, máy tính giữ target tại vị trí hiện tại của follower và phát stream trước khoảng 1,2 giây. Sau đó gửi yêu cầu Offboard, duy trì stream và chờ cả ACK lẫn heartbeat xác nhận mode. Chỉ khi active mới áp target đội hình; giới hạn tốc độ dịch chuyển target để không nhảy ngay đến offset mới. Leader không bị chuyển mode.
+Vòng đời: `idle → priming → switching → active`. Khi priming, máy tính giữ target tại vị trí hiện tại của follower và phát stream trước khoảng 1,2 giây. Sau đó gửi yêu cầu Offboard, duy trì stream và chờ cả ACK lẫn heartbeat xác nhận mode. Chỉ khi active mới áp target đội hình; giới hạn tốc độ dịch chuyển target để không nhảy ngay đến offset mới (hoặc nội suy theo thời gian `formation time` nếu được cấu hình). Leader không bị chuyển mode bởi `formation start`.
+
+## 5b. Gửi tọa độ, thời gian đến đích và thrust tới từng drone (leader & follower)
+
+Có thể điều khiển trực tiếp Offboard cho riêng leader, từng follower hoặc toàn bộ đội bay bằng nhóm lệnh `setpoint`:
+
+```text
+setpoint goto 1 5 0 -3 time=4
+setpoint goto 2 2 -2 -3 time=4 thrust=0.55
+setpoint fleet 4 0 -3 time=3 thrust=0.55 yaw=0
+setpoint thrust all 0.55
+setpoint wait 10
+setpoint status
+setpoint stop
+```
+
+- `time=SEC`: đặt thời gian đến setpoint đích (giây). Chương trình tự nội suy quỹ đạo tuyến tính `position` + feedforward `velocity` từ vị trí hiện tại tới đích sao cho đạt đích đúng `SEC` giây (bắt đầu tính sau khi đã vào Offboard; kiểm tra không vượt `max_speed`).
+- `thrust=0..1`: gửi kèm `SET_ATTITUDE_TARGET` với `thrust` chuẩn hóa `0.0..1.0` (và quaternion yaw phẳng). Lưu ý trên PX4 thật: bộ điều khiển PX4 Offboard xử lý `SET_POSITION_TARGET_LOCAL_NED` và `SET_ATTITUDE_TARGET` ở hai tầng khác nhau (gửi đồng thời cả hai sẽ làm vòng điều khiển nhận setpoint mới nhất sau cùng); dùng riêng `setpoint thrust` khi muốn điều khiển thrust thuần túy.
+- `setpoint fleet N E D ...`: gửi tọa độ `N E D` cho `leader` và `N E D + offset` cho từng `follower`, nhắm đích danh theo `system_id` và `component_id` của từng drone.
+
+## 5c. Hiệu chuẩn góc lệch yaw và chuyển đổi hệ tọa độ trước cất cánh
+
+Thực hiện theo mô hình biến đổi trong [Chuyển hệ toạ độ.pdf](Chuye%CC%82%CC%89n%20he%CC%A3%CC%82%20toa%CC%A3%20%C4%91o%CC%A3%CC%82.pdf): đặt các drone đứng yên trên mặt đất (**disarmed, ON_GROUND**) sao cho **mũi các drone song song nhau theo cùng một hướng** trong 1–2 giây rồi chạy lệnh hiệu chuẩn:
+
+```text
+calibrate offset 1.5
+calibrate gps 1.5
+calibrate manual 1.5 2:-3,-2,0 3:-3,2,0
+calibrate yaw 1.5
+calibrate status
+formation yaw on
+```
+
+- Chương trình thu mẫu liên tục trong `1.5` giây (mặc định; cho phép `0.5..10s`), kiểm tra drone đứng yên (không quay/trôi), tính độ lệch góc hướng giữa hệ `{L}` và `{F}`: `yaw_offset = wrap(yaw_L(0) - yaw_F(0))` và vector tịnh tiến `t_{F->L}^L = p_L^L(0) + d_init^L - R_z(yaw_offset) * p_F^F(0)` rồi cập nhật `origin`, `yaw_offset` và `frame_confirmed = true`.
+- `offset`: dùng `drone.offset` trong config làm `d_init^L`; `gps`: tự tính `d_init^L` từ `GLOBAL_POSITION_INT`; `manual`: nhập tay `ID:N,E,D`; `yaw`: chỉ hiệu chuẩn `yaw_offset` mà giữ nguyên `origin`.
+- `formation yaw on|off`: khi bật `on`, các follower tự động quay mũi bám theo góc yaw của leader (đã bù `yaw_offset`).
+- Trong mô phỏng `--sim`, có thể thử lệch la bàn & gốc local NED bằng `sim bias ID YAW_DEG [OX OY OZ]` và xoay mũi leader bằng `sim yaw ID YAW_DEG`.
 
 Mode Offboard yêu cầu stream liên tục; xem [PX4 Offboard](https://docs.px4.io/main/en/flight_modes/offboard.html). Cần kiểm tra `COM_OF_LOSS_T` và `COM_OBL_RC_ACT` phù hợp trên PX4. Ứng dụng không tự sửa chúng. Khi máy tính/router chết, ứng dụng không còn khả năng gửi Hold; failsafe onboard phải xử lý.
 

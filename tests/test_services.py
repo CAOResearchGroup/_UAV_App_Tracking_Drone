@@ -4,6 +4,7 @@ import unittest
 from support import FakeTransport, MemoryLog, Packet, Vec3, ready_state
 from multi_drone.commands import CommandService
 from multi_drone.config import Config
+from multi_drone.frames import FrameTransform, circular_mean, gps_relative_ned, rotate_z, wrap_angle
 from multi_drone.models import Target
 from multi_drone.parameters import ParameterService, encode_parameter, decode_parameter
 from multi_drone.safety import Safety, SafetyError
@@ -205,3 +206,70 @@ class SafetyTests(unittest.TestCase):
     def test_nonfinite_vector(self):
         with self.assertRaises(ValueError):
             Vec3(float("nan"), 0, 0)
+
+    def test_target_validation_thrust_and_arrival_time(self):
+        t = Target(1, Vec3(1, 2, -3), thrust=0.6, arrival_time=2.5)
+        self.assertEqual((t.thrust, t.arrival_time), (0.6, 2.5))
+        t_only = Target(1, thrust=0.5)
+        self.assertEqual(t_only.thrust, 0.5)
+        for bad_kwargs in (
+            {},
+            {"velocity": Vec3(1, 0, 0), "thrust": 0.5},
+            {"position": Vec3(0, 0, -3), "thrust": -0.1},
+            {"position": Vec3(0, 0, -3), "thrust": 1.1},
+            {"position": Vec3(0, 0, -3), "thrust": True},
+            {"position": Vec3(0, 0, -3), "arrival_time": 0.0},
+            {"position": Vec3(0, 0, -3), "arrival_time": -1.0},
+            {"position": Vec3(0, 0, -3), "arrival_time": float("nan")},
+            {"thrust": 0.5, "arrival_time": 2.0},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    Target(1, **bad_kwargs)
+
+    def test_safety_targets_with_feedforward_and_thrust_only(self):
+        self.safety.targets({1: Target(1, Vec3(0.5, 0, -3), velocity=Vec3(1.0, 0, 0), thrust=0.55)}, self.states, 1, .05)
+        self.safety.targets({1: Target(1, thrust=0.55), 2: Target(2, thrust=0.55)}, self.states, 1, .05)
+        with self.assertRaisesRegex(SafetyError, "Feedforward"):
+            self.safety.targets({1: Target(1, Vec3(0.5, 0, -3), velocity=Vec3(10, 0, 0))}, self.states, 1, .05)
+
+    def test_frame_transform_pdf_equations_and_helpers(self):
+        import math
+        self.assertAlmostEqual(wrap_angle(math.radians(190)), math.radians(-170), places=6)
+        mean = circular_mean([math.radians(175), math.radians(-175)])
+        self.assertAlmostEqual(abs(mean), math.pi, places=6)
+
+        p_l0 = Vec3(1.0, 2.0, 0.0)
+        d_init = Vec3(-3.0, -2.0, 0.0)
+        p_f0 = Vec3(4.0, -1.0, 0.5)
+        delta_psi = math.radians(30.0)
+        tf = FrameTransform.from_calibration(p_l0, p_f0, d_init, delta_psi)
+
+        # Eq. (2) at t=0 gives p_L(0) + d_init.
+        p_f_in_l = tf.to_common_position(p_f0)
+        self.assertLess((p_f_in_l - (p_l0 + d_init)).norm(), 1e-9)
+
+        # Round-trip Eq. (12)-(14) between {L} and {F}.
+        p_common = Vec3(5.0, -3.0, -4.0)
+        p_local = tf.to_local_position(p_common)
+        self.assertLess((tf.to_common_position(p_local) - p_common).norm(), 1e-9)
+        vel_common = Vec3(1.2, -0.8, 0.3)
+        self.assertLess((tf.to_common_velocity(tf.to_local_velocity(vel_common)) - vel_common).norm(), 1e-9)
+        self.assertAlmostEqual(tf.to_common_yaw(tf.to_local_yaw(0.75)), 0.75, places=9)
+
+        # Safety.common_position/velocity/yaw with origin + yaw_offset.
+        self.config.drones[1].origin = tf.translation
+        self.config.drones[1].yaw_offset = delta_psi
+        self.states[2].position = p_f0
+        self.states[2].velocity = tf.to_local_velocity(vel_common)
+        self.states[2].yaw = tf.to_local_yaw(0.75)
+        self.assertLess((self.safety.common_position(self.states[2]) - (p_l0 + d_init)).norm(), 1e-9)
+        self.assertLess((self.safety.common_velocity(self.states[2]) - vel_common).norm(), 1e-9)
+        self.assertAlmostEqual(self.safety.common_yaw(self.states[2]), 0.75, places=9)
+
+        # GPS relative NED consistency.
+        rel = gps_relative_ned({"lat": 10.7765, "lon": 106.7000, "alt": 10.0},
+                               {"lat": 10.7765 + math.degrees(-3.0 / 6378137.0),
+                                "lon": 106.7000 + math.degrees(-2.0 / (6378137.0 * math.cos(math.radians(10.7765)))),
+                                "alt": 11.5})
+        self.assertLess((rel - Vec3(-3.0, -2.0, -1.5)).norm(), 1e-3)

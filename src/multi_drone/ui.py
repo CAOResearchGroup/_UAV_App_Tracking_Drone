@@ -12,7 +12,7 @@ from pathlib import Path
 from .app import App
 from .config import Config
 from .logger import json_safe, replay
-from .models import Vec3
+from .models import Target, Vec3
 from .simulator import SimTransport
 
 
@@ -31,8 +31,21 @@ HELP = """Commands (NED: x=North, y=East, z=Down; distances m):
   params set ID NAME VALUE          Ghi và đọc lại; chỉ khi disarmed/on-ground
   formation setup LEADER F1 [F2]    Chọn vai trò từ các ID có trong config
   formation offset ID N E D         Đặt offset trong hệ NED chung, khi idle
+  formation time SECONDS|off        Đặt thời gian đến đích (giây) cho đội hình, khi idle
+  formation yaw on|off              Bật/tắt bám hướng mũi yaw của leader (đã bù lệch)
   formation start|stop|status       Bắt đầu/dừng/xem luồng Offboard leader-follower
   formation wait [seconds]          Chờ xác nhận active; lỗi nếu vào Offboard thất bại
+  calibrate offset|gps|yaw [sec]    Hiệu chuẩn lệch góc yaw & gốc NED trước cất cánh (1-2s)
+  calibrate manual [sec] ID:N,E,D   Hiệu chuẩn dùng khoảng cách ban đầu d_init đo tay
+  calibrate status                  Xem kết quả hiệu chuẩn gần nhất
+  setpoint goto TARGET N E D [time=SEC] [thrust=0..1] [yaw=RAD]
+                                    Gửi tọa độ NED (+ thời gian đến, thrust) tới leader/follower
+  setpoint fleet N E D [time=SEC] [thrust=0..1] [yaw=RAD]
+                                    Gửi tọa độ (+ offset) tới leader và mọi follower
+  setpoint thrust TARGET VALUE [yaw=RAD]
+                                    Gửi thrust (0..1) trực tiếp tới từng drone
+  setpoint wait [TARGET] [seconds]  Chờ tới khi hoàn tất quỹ đạo đến đích
+  setpoint status|stop [TARGET]     Xem trạng thái / dừng phát setpoint trực tiếp
   algorithm load PATH.py            Nạp hàm step(context), chạy trong worker riêng
   algorithm builtin|status          Dùng thuật toán offset mặc định / xem plugin
   streams TARGET                    Yêu cầu các luồng MAVLink đã chọn
@@ -41,6 +54,8 @@ HELP = """Commands (NED: x=North, y=East, z=Down; distances m):
   config                            Xem origin, offset và các giới hạn
   log                               Xem đường dẫn session JSONL
   sim move ID N E D                 Di chuyển drone mô phỏng (leader)
+  sim bias ID YAW_DEG [OX OY OZ]    Giả lập lệch la bàn (độ) & gốc local NED
+  sim yaw ID YAW_DEG                Đặt góc mũi yaw (độ) cho drone mô phỏng
   sim drop|freeze|reject ID on|off   Thử mất link / stale state / command rejection
   wait SECONDS                      Chờ trong script trong khi vòng điều khiển chạy
   require-sim                       Chặn chạy script demo nhầm trên drone thật
@@ -51,6 +66,31 @@ HELP = """Commands (NED: x=North, y=East, z=Down; distances m):
 
 def print_json(value):
     print(json.dumps(json_safe(value), ensure_ascii=False, allow_nan=False), flush=True)
+
+
+def _parse_setpoint_options(tokens):
+    arrival_time = thrust = yaw = None
+    seen = set()
+    for token in tokens:
+        if "=" not in token:
+            raise ValueError(f"Expected key=value option, got {token!r}")
+        key, raw = token.split("=", 1)
+        key = key.lower()
+        if key == "t":
+            key = "time"
+        if key not in ("time", "thrust", "yaw"):
+            raise ValueError(f"Unknown setpoint option {key!r}; use time=, thrust=, yaw=")
+        if key in seen:
+            raise ValueError(f"Duplicate setpoint option {key!r}")
+        seen.add(key)
+        val = float(raw)
+        if key == "time":
+            arrival_time = val
+        elif key == "thrust":
+            thrust = val
+        else:
+            yaw = val
+    return arrival_time, thrust, yaw
 
 
 class Shell:
@@ -77,6 +117,8 @@ class Shell:
                 print_json({"endpoint": app.endpoint, "connected": app.transport is not None,
                             "last_error": app.last_error, "logging": app.logger.status(),
                             "formation": app.coordinator.status() if app.coordinator else None,
+                            "setpoints": app.setpoints.status() if app.setpoints else None,
+                            "calibration": app.calibrator.last_result if app.calibrator else None,
                             "vehicles": {str(n): s.as_dict(time.monotonic()) for n, s in states.items()}})
         elif command == "plot":
             operation = args[0] if len(args) == 1 else ""
@@ -157,6 +199,15 @@ class Shell:
                 with coordinator.lock:
                     coordinator.require_idle()
                     app.config.drone(int(rest[0])).offset = Vec3.parse([float(v) for v in rest[1:]])
+            elif operation == "time":
+                if len(rest) != 1:
+                    raise ValueError("Usage: formation time SECONDS|off")
+                value = None if rest[0].lower() in ("off", "none", "auto", "0") else float(rest[0])
+                coordinator.set_arrival_time(value)
+            elif operation == "yaw":
+                if len(rest) != 1 or rest[0].lower() not in ("on", "off"):
+                    raise ValueError("Usage: formation yaw on|off")
+                coordinator.set_match_leader_yaw(rest[0].lower() == "on")
             elif operation == "start":
                 coordinator.start()
             elif operation == "stop":
@@ -171,8 +222,92 @@ class Shell:
                 if coordinator.phase != "active":
                     raise RuntimeError(coordinator.reason or "Formation did not become active")
             elif operation != "status":
-                raise ValueError("formation setup|offset|start|stop|status")
+                raise ValueError("formation setup|offset|time|start|stop|status")
             print_json(coordinator.status())
+        elif command == "setpoint":
+            if app.transport is None or app.setpoints is None:
+                raise RuntimeError("Not connected")
+            if not args:
+                raise ValueError("Usage: setpoint goto|fleet|thrust|wait|status|stop ...")
+            operation, *rest = args
+            if operation == "goto":
+                if len(rest) < 4:
+                    raise ValueError("Usage: setpoint goto TARGET N E D [time=SEC] [thrust=0..1] [yaw=RAD]")
+                ids = app.targets(rest[0])
+                pos = Vec3.parse([float(v) for v in rest[1:4]])
+                arrival_time, thrust, yaw = _parse_setpoint_options(rest[4:])
+                targets = {n: Target(n, position=pos, yaw=yaw, thrust=thrust, arrival_time=arrival_time) for n in ids}
+                print_json(app.send_setpoints(targets))
+            elif operation == "fleet":
+                if len(rest) < 3:
+                    raise ValueError("Usage: setpoint fleet N E D [time=SEC] [thrust=0..1] [yaw=RAD]")
+                pos = Vec3.parse([float(v) for v in rest[0:3]])
+                arrival_time, thrust, yaw = _parse_setpoint_options(rest[3:])
+                print_json(app.send_fleet_setpoint(pos, arrival_time=arrival_time, thrust=thrust, yaw=yaw))
+            elif operation == "thrust":
+                if len(rest) < 2:
+                    raise ValueError("Usage: setpoint thrust TARGET VALUE [yaw=RAD]")
+                ids = app.targets(rest[0])
+                thrust = float(rest[1])
+                arrival_time, opt_thrust, yaw = _parse_setpoint_options(rest[2:])
+                if arrival_time is not None or opt_thrust is not None:
+                    raise ValueError("setpoint thrust only accepts optional yaw=")
+                targets = {n: Target(n, yaw=yaw, thrust=thrust) for n in ids}
+                print_json(app.send_setpoints(targets))
+            elif operation == "wait":
+                if len(rest) == 0:
+                    print_json(app.setpoints.wait(None, 30.0))
+                elif len(rest) == 1:
+                    print_json(app.setpoints.wait(None, float(rest[0])))
+                elif len(rest) == 2:
+                    print_json(app.setpoints.wait(app.targets(rest[0]), float(rest[1])))
+                else:
+                    raise ValueError("Usage: setpoint wait [TARGET] [seconds]")
+            elif operation == "status":
+                if len(rest) > 1:
+                    raise ValueError("Usage: setpoint status [TARGET]")
+                ids = app.targets(rest[0]) if rest else None
+                print_json(app.setpoints.status(ids))
+            elif operation == "stop":
+                if len(rest) > 1:
+                    raise ValueError("Usage: setpoint stop [TARGET]")
+                ids = app.targets(rest[0]) if rest else None
+                app.setpoints.stop(ids)
+                print_json(app.setpoints.status(ids))
+            else:
+                raise ValueError("Usage: setpoint goto|fleet|thrust|wait|status|stop ...")
+        elif command == "calibrate":
+            if app.transport is None or app.calibrator is None:
+                raise RuntimeError("Not connected")
+            if not args:
+                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | status")
+            operation, *rest = args
+            if operation == "status":
+                print_json({"calibration": app.calibrator.last_result})
+            elif operation in ("offset", "gps", "yaw"):
+                if len(rest) > 1:
+                    raise ValueError(f"Usage: calibrate {operation} [seconds]")
+                dur = float(rest[0]) if rest else 1.5
+                print_json(app.calibrate(mode=operation, duration=dur))
+            elif operation == "manual":
+                if not rest:
+                    raise ValueError("Usage: calibrate manual [seconds] ID:N,E,D ...")
+                dur = 1.5
+                items = rest
+                if ":" not in rest[0]:
+                    dur = float(rest[0])
+                    items = rest[1:]
+                if not items:
+                    raise ValueError("Usage: calibrate manual [seconds] ID:N,E,D ...")
+                d_init = {}
+                for item in items:
+                    if ":" not in item:
+                        raise ValueError(f"Expected ID:N,E,D, got {item!r}")
+                    raw_id, coords = item.split(":", 1)
+                    d_init[int(raw_id)] = Vec3.parse([float(v) for v in coords.split(",")])
+                print_json(app.calibrate(mode="manual", duration=dur, d_init=d_init))
+            else:
+                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | status")
         elif command == "algorithm":
             operation, *rest = args
             lock = app.coordinator.lock if app.coordinator else threading.RLock()
@@ -208,7 +343,7 @@ class Shell:
             if not isinstance(app.transport, SimTransport):
                 raise ValueError("sim commands require simulation transport")
             operation, raw_id, *values = args
-            app.transport.control(operation, int(raw_id), [float(v) for v in values] if operation == "move" else values)
+            app.transport.control(operation, int(raw_id), [float(v) for v in values] if operation in ("move", "bias", "yaw") else values)
             print_json({"sim": operation, "target": int(raw_id)})
         elif command == "wait":
             duration = float(args[0])

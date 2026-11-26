@@ -14,6 +14,7 @@ class DroneConfig:
     role: str
     offset: Vec3 = field(default_factory=lambda: Vec3(0, 0, 0))
     origin: Vec3 | None = None
+    yaw_offset: float = 0.0
 
 
 @dataclass
@@ -58,6 +59,10 @@ class Config:
             raise ValueError("Invalid altitude or battery limits")
         if self.failsafe not in ("hold", "land", "rtl") or type(self.frame_confirmed) is not bool:
             raise ValueError("Invalid failsafe/frame_confirmed")
+        for drone in self.drones:
+            if isinstance(drone.yaw_offset, bool) or not isinstance(drone.yaw_offset, (int, float)) or not math.isfinite(drone.yaw_offset):
+                raise ValueError(f"Drone {drone.system_id}: yaw_offset must be finite")
+            drone.yaw_offset = float(drone.yaw_offset)
 
     @property
     def leader_id(self) -> int:
@@ -88,6 +93,7 @@ class Config:
             system_id=d["system_id"], role=d["role"],
             offset=Vec3.parse(d.get("offset", [0, 0, 0])),
             origin=Vec3.parse(d["origin"]) if d.get("origin") is not None else None,
+            yaw_offset=float(d.get("yaw_offset", 0.0)),
         ) for d in raw.pop("drones")]
         return cls(drones=drones, **raw)
 

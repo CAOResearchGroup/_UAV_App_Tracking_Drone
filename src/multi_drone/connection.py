@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -65,18 +66,29 @@ class MavlinkTransport(Transport):
             self.link.mav.command_long_send(system_id, component_id, command, 0, *(params + [0.] * (7-len(params))))
 
     def setpoint(self, target, component_id):
-        position, velocity = target.position, target.velocity
-        # Ignore acceleration, yaw-rate; enable only the requested control fields.
-        mask = (7 << 6) | (1 << 11) | ((7 << 3) if position else 7)
-        if target.yaw is None:
-            mask |= 1 << 10
+        time_ms = int((time.monotonic() - self.started) * 1000) & 0xFFFFFFFF
         with self.lock:
-            self.link.mav.set_position_target_local_ned_send(
-                int((time.monotonic()-self.started)*1000) & 0xFFFFFFFF,
-                target.system_id, component_id, 1, mask,
-                *(list(position) if position else [0., 0., 0.]),
-                *(list(velocity) if velocity else [0., 0., 0.]),
-                0., 0., 0., target.yaw or 0., 0.)
+            if target.position is not None or target.velocity is not None:
+                # Ignore acceleration (bits 6..8) and yaw_rate (bit 11).
+                mask = (7 << 6) | (1 << 11)
+                if target.position is None:
+                    mask |= 7
+                if target.velocity is None:
+                    mask |= 7 << 3
+                if target.yaw is None:
+                    mask |= 1 << 10
+                self.link.mav.set_position_target_local_ned_send(
+                    time_ms,
+                    target.system_id, component_id, 1, mask,
+                    *(list(target.position) if target.position else [0., 0., 0.]),
+                    *(list(target.velocity) if target.velocity else [0., 0., 0.]),
+                    0., 0., 0., target.yaw or 0., 0.)
+            if target.thrust is not None:
+                yaw = float(target.yaw) if target.yaw is not None else 0.0
+                q = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+                # type_mask=7 ignores body roll/pitch/yaw rates; uses attitude quaternion + collective thrust.
+                self.link.mav.set_attitude_target_send(
+                    time_ms, target.system_id, component_id, 7, q, 0.0, 0.0, 0.0, float(target.thrust))
 
     def parameter(self, system_id, component_id, operation, name="", value=0, param_type=9):
         encoded = name.encode("ascii")
