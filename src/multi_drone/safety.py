@@ -47,11 +47,11 @@ class Safety:
             return None
         return wrap_angle(state.yaw + self.config.drone(state.system_id).yaw_offset)
 
-    def ready(self, state, now, airborne=True, require_position=True):
+    def ready(self, state, now, airborne=True, require_position=True, require_armed=True, require_common=True):
         self.connected(state, now)
         if require_position and (state.position_at is None or now-state.position_at > self.config.state_timeout):
             raise SafetyError(f"Drone {state.system_id}: stale/missing position")
-        if not state.armed:
+        if require_armed and not state.armed:
             raise SafetyError(f"Drone {state.system_id}: not armed")
         if airborne and (state.landed != 2 or state.landed_at is None or now-state.landed_at > self.config.health_timeout):
             raise SafetyError(f"Drone {state.system_id}: not confirmed airborne")
@@ -69,7 +69,10 @@ class Safety:
         if battery.value < self.config.min_battery or state.value("battery.chargeState") in (3, 4, 5, 6):
             raise SafetyError(f"Drone {state.system_id}: battery low/critical")
         if require_position:
-            self.common_position(state)
+            if state.position is None:
+                raise SafetyError(f"Drone {state.system_id}: local origin/position not configured")
+            if require_common:
+                self.common_position(state)
 
     def fleet(self, states, ids, now):
         if not self.config.frame_confirmed:

@@ -11,6 +11,8 @@ from pathlib import Path
 
 from .app import App
 from .config import Config
+from .exporter import export_csv
+from .frames import parse_fld_spec
 from .logger import json_safe, replay
 from .models import Target, Vec3
 from .simulator import SimTransport
@@ -24,22 +26,32 @@ HELP = """Commands (NED: x=North, y=East, z=Down; distances m):
   messages watch TARGET [seconds]    Theo dõi thông báo mới, mặc định 30 giây
   plot open|close|status            Đồ thị realtime, kéo thả/gộp theo từng drone
   arm|disarm TARGET                 TARGET = ID, 1,2,3, all, leader, followers
-  takeoff TARGET [height_m]         Cất cánh theo độ cao so với home
+  kill TARGET                       Ngắt khẩn cấp (Force Disarm 400 param2=21196), tắt động cơ ngay lập tức
+  takeoff TARGET [height_m]         Cất cánh (hoặc đổi sang mode TAKEOFF nếu chưa arm)
   position|hold|land|rtl TARGET     Chuyển mode; position = PX4 POSCTL
   params list ID [filter]           Đọc toàn bộ parameter, lọc theo tên
   params get ID NAME                Đọc một parameter
   params set ID NAME VALUE          Ghi và đọc lại; chỉ khi disarmed/on-ground
   formation setup LEADER F1 [F2]    Chọn vai trò từ các ID có trong config
-  formation offset ID N E D         Đặt offset trong hệ NED chung, khi idle
+  formation frame ned|body          Chọn hệ tọa độ offset: NED cố định hoặc FLD theo thân leader
+  formation offset ID N E D|DIR R   Đặt offset (NED hoặc left|right|front|back R khi frame=body)
   formation time SECONDS|off        Đặt thời gian đến đích (giây) cho đội hình, khi idle
   formation yaw on|off              Bật/tắt bám hướng mũi yaw của leader (đã bù lệch)
   formation start|stop|status       Bắt đầu/dừng/xem luồng Offboard leader-follower
   formation wait [seconds]          Chờ xác nhận active; lỗi nếu vào Offboard thất bại
   calibrate offset|gps|yaw [sec]    Hiệu chuẩn lệch góc yaw & gốc NED trước cất cánh (1-2s)
-  calibrate manual [sec] ID:N,E,D   Hiệu chuẩn dùng khoảng cách ban đầu d_init đo tay
+  calibrate manual [sec] ID:N,E,D   Hiệu chuẩn dùng khoảng cách ban đầu d_init theo NED
+  calibrate body [sec] [--parallel] ID:F,L,D|DIR:R
+                                    Hiệu chuẩn dùng vị trí ban đầu theo thân Leader (FLD)
   calibrate status                  Xem kết quả hiệu chuẩn gần nhất
+  setpoint takeoff TARGET [height_m] [time=SEC] [yaw=RAD]
+                                    Cất cánh bằng OFFBOARD (không cần GPS/HOME/RC)
   setpoint goto TARGET N E D [time=SEC] [thrust=0..1] [yaw=RAD]
                                     Gửi tọa độ NED (+ thời gian đến, thrust) tới leader/follower
+  setpoint move TARGET F L D [time=SEC] [yaw=RAD]
+                                    Bay dịch tương đối theo thân (Forward-Left-Down) từ vị trí hiện tại
+  setpoint spin TARGET ANGLE_DEG [time=SEC]
+                                    Đứng yên tại chỗ, xoay yaw mượt quanh trục Z (độ) trong time giây
   setpoint fleet N E D [time=SEC] [thrust=0..1] [yaw=RAD]
                                     Gửi tọa độ (+ offset) tới leader và mọi follower
   setpoint thrust TARGET VALUE [yaw=RAD]
@@ -53,6 +65,7 @@ HELP = """Commands (NED: x=North, y=East, z=Down; distances m):
   disconnect                        Dừng điều phối, ngắt kết nối
   config                            Xem origin, offset và các giới hạn
   log                               Xem đường dẫn session JSONL
+  log export [OUT_DIR] [--sparse]   Xuất log phiên hiện tại ra các file .csv
   sim move ID N E D                 Di chuyển drone mô phỏng (leader)
   sim bias ID YAW_DEG [OX OY OZ]    Giả lập lệch la bàn (độ) & gốc local NED
   sim yaw ID YAW_DEG                Đặt góc mũi yaw (độ) cho drone mô phỏng
@@ -167,7 +180,7 @@ class Shell:
                     time.sleep(min(1, max(0, deadline-time.monotonic())))
             except KeyboardInterrupt:
                 pass
-        elif command in ("arm", "disarm", "takeoff", "position", "hold", "land", "rtl"):
+        elif command in ("arm", "disarm", "kill", "takeoff", "position", "hold", "land", "rtl"):
             if not args:
                 raise ValueError(f"Usage: {command} TARGET" + (" [height_m]" if command == "takeoff" else ""))
             result = app.command(command, app.targets(args[0]), float(args[1]) if len(args) > 1 else 3.)
@@ -198,7 +211,17 @@ class Shell:
             elif operation == "offset":
                 with coordinator.lock:
                     coordinator.require_idle()
-                    app.config.drone(int(rest[0])).offset = Vec3.parse([float(v) for v in rest[1:]])
+                    target_id = int(rest[0])
+                    if len(rest) in (3, 4) and rest[1].lower() in ("left", "right", "front", "forward", "back", "behind"):
+                        if coordinator.offset_frame != "body":
+                            raise ValueError("Directional offsets require 'formation frame body' first")
+                        app.config.drone(target_id).offset = parse_fld_spec(":".join(rest[1:]))
+                    else:
+                        app.config.drone(target_id).offset = Vec3.parse([float(v) for v in rest[1:]])
+            elif operation == "frame":
+                if len(rest) != 1 or rest[0].lower() not in ("ned", "body"):
+                    raise ValueError("Usage: formation frame ned|body")
+                coordinator.set_offset_frame(rest[0].lower())
             elif operation == "time":
                 if len(rest) != 1:
                     raise ValueError("Usage: formation time SECONDS|off")
@@ -222,15 +245,29 @@ class Shell:
                 if coordinator.phase != "active":
                     raise RuntimeError(coordinator.reason or "Formation did not become active")
             elif operation != "status":
-                raise ValueError("formation setup|offset|time|start|stop|status")
+                raise ValueError("formation setup|frame|offset|time|yaw|start|stop|status")
             print_json(coordinator.status())
         elif command == "setpoint":
             if app.transport is None or app.setpoints is None:
                 raise RuntimeError("Not connected")
             if not args:
-                raise ValueError("Usage: setpoint goto|fleet|thrust|wait|status|stop ...")
+                raise ValueError("Usage: setpoint takeoff|goto|move|spin|fleet|thrust|wait|status|stop ...")
             operation, *rest = args
-            if operation == "goto":
+            if operation == "takeoff":
+                if not rest:
+                    raise ValueError("Usage: setpoint takeoff TARGET [height_m] [time=SEC] [yaw=RAD]")
+                ids = app.targets(rest[0])
+                if len(rest) >= 2 and "=" not in rest[1]:
+                    height = float(rest[1])
+                    opt_tokens = rest[2:]
+                else:
+                    height = 1.0
+                    opt_tokens = rest[1:]
+                arrival_time, opt_thrust, yaw = _parse_setpoint_options(opt_tokens)
+                if opt_thrust is not None:
+                    raise ValueError("setpoint takeoff only accepts optional time= and yaw=")
+                print_json(app.takeoff_offboard(ids, height=height, arrival_time=arrival_time, yaw=yaw))
+            elif operation == "goto":
                 if len(rest) < 4:
                     raise ValueError("Usage: setpoint goto TARGET N E D [time=SEC] [thrust=0..1] [yaw=RAD]")
                 ids = app.targets(rest[0])
@@ -238,6 +275,24 @@ class Shell:
                 arrival_time, thrust, yaw = _parse_setpoint_options(rest[4:])
                 targets = {n: Target(n, position=pos, yaw=yaw, thrust=thrust, arrival_time=arrival_time) for n in ids}
                 print_json(app.send_setpoints(targets))
+            elif operation == "move":
+                if len(rest) < 4:
+                    raise ValueError("Usage: setpoint move TARGET F L D [time=SEC] [yaw=RAD]")
+                ids = app.targets(rest[0])
+                delta_fld = Vec3.parse([float(v) for v in rest[1:4]])
+                arrival_time, opt_thrust, yaw = _parse_setpoint_options(rest[4:])
+                if opt_thrust is not None:
+                    raise ValueError("setpoint move only accepts optional time= and yaw=")
+                print_json(app.move_relative(ids, delta_fld, arrival_time=arrival_time, yaw=yaw))
+            elif operation == "spin":
+                if len(rest) < 2:
+                    raise ValueError("Usage: setpoint spin TARGET ANGLE_DEG [time=SEC]")
+                ids = app.targets(rest[0])
+                angle_deg = float(rest[1])
+                arrival_time, opt_thrust, opt_yaw = _parse_setpoint_options(rest[2:])
+                if opt_thrust is not None or opt_yaw is not None:
+                    raise ValueError("setpoint spin only accepts optional time=")
+                print_json(app.spin(ids, angle_deg, arrival_time=arrival_time))
             elif operation == "fleet":
                 if len(rest) < 3:
                     raise ValueError("Usage: setpoint fleet N E D [time=SEC] [thrust=0..1] [yaw=RAD]")
@@ -275,12 +330,12 @@ class Shell:
                 app.setpoints.stop(ids)
                 print_json(app.setpoints.status(ids))
             else:
-                raise ValueError("Usage: setpoint goto|fleet|thrust|wait|status|stop ...")
+                raise ValueError("Usage: setpoint takeoff|goto|move|spin|fleet|thrust|wait|status|stop ...")
         elif command == "calibrate":
             if app.transport is None or app.calibrator is None:
                 raise RuntimeError("Not connected")
             if not args:
-                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | status")
+                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | body [seconds] [--parallel] ID:F,L,D|DIR:R ... | status")
             operation, *rest = args
             if operation == "status":
                 print_json({"calibration": app.calibrator.last_result})
@@ -306,8 +361,29 @@ class Shell:
                     raw_id, coords = item.split(":", 1)
                     d_init[int(raw_id)] = Vec3.parse([float(v) for v in coords.split(",")])
                 print_json(app.calibrate(mode="manual", duration=dur, d_init=d_init))
+            elif operation == "body":
+                if not rest:
+                    raise ValueError("Usage: calibrate body [seconds] [--parallel] ID:F,L,D|ID:DIR:DIST ...")
+                dur = 1.5
+                parallel = None
+                dur_set = False
+                d_init = {}
+                for token in rest:
+                    if token == "--parallel":
+                        parallel = True
+                    elif ":" not in token:
+                        if dur_set:
+                            raise ValueError(f"Unexpected token {token!r}; expected ID:F,L,D or ID:DIR:DIST")
+                        dur = float(token)
+                        dur_set = True
+                    else:
+                        raw_id, spec = token.split(":", 1)
+                        d_init[int(raw_id)] = parse_fld_spec(spec)
+                if not d_init:
+                    raise ValueError("Usage: calibrate body [seconds] [--parallel] ID:F,L,D|ID:DIR:DIST ...")
+                print_json(app.calibrate(mode="body", duration=dur, d_init=d_init, align_yaw=parallel))
             else:
-                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | status")
+                raise ValueError("Usage: calibrate offset|gps|yaw [seconds] | manual [seconds] ID:N,E,D ... | body [seconds] [--parallel] ID:F,L,D|DIR:R ... | status")
         elif command == "algorithm":
             operation, *rest = args
             lock = app.coordinator.lock if app.coordinator else threading.RLock()
@@ -338,7 +414,23 @@ class Shell:
         elif command == "config":
             print_json(app.config.as_dict())
         elif command == "log":
-            print_json({"log": str(app.logger.path.resolve()), "logging": app.logger.status()})
+            if not args:
+                print_json({"log": str(app.logger.path.resolve()), "logging": app.logger.status()})
+            elif args[0] == "export":
+                out_dir = None
+                sparse = False
+                for token in args[1:]:
+                    if token == "--sparse":
+                        sparse = True
+                    elif token.startswith("-"):
+                        raise ValueError(f"Unknown flag {token!r}; use --sparse")
+                    elif out_dir is None:
+                        out_dir = token
+                    else:
+                        raise ValueError("Usage: log export [OUT_DIR] [--sparse]")
+                print_json(app.export_csv(out_dir, sparse=sparse))
+            else:
+                raise ValueError("Usage: log | log export [OUT_DIR] [--sparse]")
         elif command == "sim":
             if not isinstance(app.transport, SimTransport):
                 raise ValueError("sim commands require simulation transport")
@@ -386,6 +478,27 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print_json({"error": str(exc)})
             return 1
+    if argv and argv[0] == "export":
+        parser = argparse.ArgumentParser(description="Export JSONL session logs to CSV files")
+        parser.add_argument("path", help="Path to session .jsonl log file")
+        parser.add_argument("-o", "--out-dir", help="Output directory for CSV files")
+        parser.add_argument("--drone", type=int, action="append", help="Filter by drone system ID, repeatable")
+        parser.add_argument("--sparse", action="store_true", help="Write only fields updated by each packet")
+        parser.add_argument("--no-rotated", action="store_true", help="Export only the given file without rotated segments")
+        options = parser.parse_args(argv[1:])
+        try:
+            summary = export_csv(
+                options.path,
+                options.out_dir,
+                drones=options.drone,
+                include_rotated=not options.no_rotated,
+                sparse=options.sparse,
+            )
+            print_json(summary)
+            return 0
+        except (OSError, ValueError) as exc:
+            print_json({"error": str(exc)})
+            return 1
     parser = argparse.ArgumentParser(description="PX4 centralized leader-follower CLI (default: simulation)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sim", action="store_true", help="Use built-in kinematic simulator")
@@ -395,6 +508,7 @@ def main(argv=None):
     parser.add_argument("--execute", action="append", default=[], help="Execute command, repeatable")
     parser.add_argument("--log-dir", default="logs")
     parser.add_argument("--plots", action="store_true", help="Open the optional live telemetry plot window")
+    parser.add_argument("--csv", action="store_true", help="Automatically export session logs to CSV on exit")
     args = parser.parse_args(argv)
     app = None
     try:
@@ -441,3 +555,8 @@ def main(argv=None):
     finally:
         if app:
             app.close()
+            if args.csv:
+                try:
+                    print_json({"csv_export": export_csv(app.logger.path)})
+                except Exception as exc:
+                    print_json({"csv_export_error": str(exc)})

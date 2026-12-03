@@ -7,8 +7,9 @@ import math
 from .algorithm_runtime import AlgorithmRunner
 from .commands import CommandService, MODE_PARAMS
 from .connection import MavlinkTransport
+from .exporter import export_csv
 from .formation import Coordinator
-from .frames import FrameCalibrator
+from .frames import FrameCalibrator, fld_to_ned
 from .logger import EventLog
 from .models import Registry, Target, Vec3
 from .notifications import add_notification
@@ -157,9 +158,30 @@ class App:
     def send_fleet_setpoint(self, position: Vec3, *, arrival_time: float | None = None, thrust: float | None = None, yaw: float | None = None) -> dict:
         if self.transport is None:
             raise RuntimeError("Not connected")
+        body_mode = bool(self.coordinator and self.coordinator.offset_frame == "body")
+        leader_id = self.coordinator.leader_id if self.coordinator else self.config.leader_id
+        leader_yaw = None
+        if body_mode:
+            if yaw is not None:
+                leader_yaw = float(yaw)
+            else:
+                states, now = self.registry.snapshot(), time.monotonic()
+                leader_state = states.get(leader_id)
+                if (
+                    leader_state is None
+                    or leader_state.yaw is None
+                    or leader_state.attitude_at is None
+                    or now - leader_state.attitude_at > self.config.state_timeout
+                ):
+                    raise SafetyError(f"Drone {leader_id}: stale/missing attitude yaw for body-frame fleet setpoint")
+                leader_yaw = self.safety.common_yaw(leader_state)
         targets = {}
         for drone in self.config.drones:
-            pos = position if drone.role == "leader" else position + drone.offset
+            if drone.system_id == leader_id or drone.role == "leader":
+                pos = position
+            else:
+                offset = fld_to_ned(drone.offset, leader_yaw) if body_mode else drone.offset
+                pos = position + offset
             targets[drone.system_id] = Target(
                 drone.system_id,
                 position=pos,
@@ -169,12 +191,99 @@ class App:
             )
         return self.send_setpoints(targets)
 
-    def calibrate(self, *, mode: str = "offset", duration: float = 1.5, d_init: dict[int, Vec3] | None = None, ids: list[int] | None = None) -> dict:
+    def move_relative(
+        self,
+        ids,
+        delta_fld: Vec3,
+        *,
+        arrival_time: float | None = None,
+        yaw: float | None = None,
+    ) -> dict:
+        if self.transport is None or self.setpoints is None:
+            raise RuntimeError("Not connected")
+        if not ids:
+            raise ValueError("At least one target is required")
+        if not self.config.frame_confirmed:
+            raise SafetyError("Set frame_confirmed only after validating the common NED frame and origins")
+        states, now = self.registry.snapshot(), time.monotonic()
+        targets = {}
+        for n in ids:
+            self.config.drone(n)
+            state = states.get(n)
+            self.safety.ready(state, now, airborne=True, require_position=True)
+            if state.yaw is None or state.attitude_at is None or now - state.attitude_at > self.config.state_timeout:
+                raise SafetyError(f"Drone {n}: stale/missing attitude yaw for relative move")
+            with self.setpoints.lock:
+                existing = self.setpoints.jobs.get(n)
+                if (
+                    existing
+                    and existing.phase == "active"
+                    and existing.last_position is not None
+                    and not existing.local_frame
+                    and state.mode == "OFFBOARD"
+                ):
+                    base_pos = existing.last_position
+                else:
+                    base_pos = self.safety.common_position(state)
+            goal = base_pos + fld_to_ned(delta_fld, self.safety.common_yaw(state))
+            targets[n] = Target(n, position=goal, yaw=yaw, arrival_time=arrival_time)
+        return self.send_setpoints(targets)
+
+    def takeoff_offboard(
+        self,
+        ids,
+        height: float = 1.0,
+        *,
+        arrival_time: float | None = None,
+        yaw: float | None = None,
+    ) -> dict:
+        if self.transport is None or self.setpoints is None:
+            raise RuntimeError("Not connected")
+        if self.coordinator and self.coordinator.phase != "idle" and (set(ids) & set(self.coordinator.follower_ids)):
+            self.coordinator.stop("Direct setpoint command overrides formation", skip_ids=list(ids))
+        return self.setpoints.takeoff(list(ids), height=height, arrival_time=arrival_time, yaw=yaw)
+
+    def spin(
+        self,
+        ids,
+        angle_deg: float,
+        *,
+        arrival_time: float | None = None,
+    ) -> dict:
+        if self.transport is None or self.setpoints is None:
+            raise RuntimeError("Not connected")
+        if self.coordinator and self.coordinator.phase != "idle" and (set(ids) & set(self.coordinator.follower_ids)):
+            self.coordinator.stop("Direct setpoint command overrides formation", skip_ids=list(ids))
+        return self.setpoints.spin(list(ids), angle_deg, arrival_time=arrival_time)
+
+    def calibrate(
+        self,
+        *,
+        mode: str = "offset",
+        duration: float = 1.5,
+        d_init: dict[int, Vec3] | None = None,
+        ids: list[int] | None = None,
+        align_yaw: bool | None = None,
+    ) -> dict:
         if self.transport is None or self.calibrator is None:
             raise RuntimeError("Not connected")
         if (self.coordinator and self.coordinator.phase != "idle") or (self.setpoints and self.setpoints.jobs):
             raise RuntimeError("Stop formation and direct setpoints before calibrating")
-        return self.calibrator.calibrate(mode=mode, duration=duration, d_init=d_init, ids=ids)
+        leader_id = self.coordinator.leader_id if self.coordinator else None
+        if ids is None and mode not in ("manual", "body") and self.coordinator:
+            ids = list(self.coordinator.follower_ids)
+        return self.calibrator.calibrate(
+            mode=mode,
+            duration=duration,
+            d_init=d_init,
+            ids=ids,
+            leader_id=leader_id,
+            align_yaw=align_yaw,
+        )
+
+    def export_csv(self, out_dir=None, *, drones=None, include_rotated: bool = True, sparse: bool = False) -> dict:
+        self.logger.flush()
+        return export_csv(self.logger.path, out_dir, drones=drones, include_rotated=include_rotated, sparse=sparse)
 
     def command(self, action, ids, altitude=3):
         if self.transport is None:
@@ -185,50 +294,62 @@ class App:
             self.setpoints.stop(ids=ids, reason="Operator command overrides setpoint", skip_ids=ids)
         states, now = self.registry.snapshot(), time.monotonic()
         futures, results, sent_at = {}, [], {}
+        takeoff_mode_targets: set[int] = set()
         for n in ids:
             try:
                 state = states.get(n)
-                self.safety.connected(state, now)
-                if action == "arm":
-                    cmd, params = 400, [1.]
-                elif action == "disarm":
-                    if state.landed != 1 or state.landed_at is None or now-state.landed_at > self.config.health_timeout:
-                        raise SafetyError("Disarm requires fresh ON_GROUND state")
-                    cmd, params = 400, [0.]
-                elif action == "takeoff":
-                    if not state.armed or state.landed != 1:
-                        raise SafetyError("Takeoff requires armed, ON_GROUND drone")
-                    if state.home_amsl is None:
-                        raise SafetyError("Home AMSL is unavailable; cannot encode takeoff altitude")
-                    if not self.config.min_altitude <= altitude <= self.config.max_altitude:
-                        raise ValueError("Takeoff altitude outside limits")
-                    cmd, params = 22, [0., 0., 0., float("nan"), float("nan"), float("nan"), state.home_amsl+altitude]
-                elif action in ("position", "hold", "land", "rtl"):
-                    cmd, params = 176, MODE_PARAMS[action]
+                if action == "kill":
+                    if state is None or state.autopilot != 12:
+                        raise SafetyError("Drone missing or unsupported autopilot")
+                    cmd, params = 400, [0., 21196.]
                 else:
-                    raise ValueError("Use arm, disarm, takeoff, position, hold, land, rtl")
+                    self.safety.connected(state, now)
+                    if action == "arm":
+                        cmd, params = 400, [1.]
+                    elif action == "disarm":
+                        if state.landed != 1 or state.landed_at is None or now-state.landed_at > self.config.health_timeout:
+                            raise SafetyError("Disarm requires fresh ON_GROUND state")
+                        cmd, params = 400, [0.]
+                    elif action == "takeoff":
+                        if state.landed != 1:
+                            raise SafetyError("Takeoff requires ON_GROUND drone")
+                        if not self.config.min_altitude <= altitude <= self.config.max_altitude:
+                            raise ValueError("Takeoff altitude outside limits")
+                        if not state.armed or state.home_amsl is None:
+                            cmd, params = 176, MODE_PARAMS["takeoff"]
+                            takeoff_mode_targets.add(n)
+                        else:
+                            cmd, params = 22, [0., 0., 0., float("nan"), float("nan"), float("nan"), state.home_amsl+altitude]
+                    elif action in ("position", "hold", "land", "rtl"):
+                        cmd, params = 176, MODE_PARAMS[action]
+                    else:
+                        raise ValueError("Use arm, disarm, kill, takeoff, position, hold, land, rtl")
                 sent_at[n] = time.monotonic()
-                futures[n] = self.commands.send(n, state.component_id, cmd, params, action)
+                futures[n] = self.commands.send(n, state.component_id, cmd, params, action, replace=(action == "kill"))
             except Exception as exc:
                 results.append({"target": n, "error": str(exc), "acknowledged": False})
         for n, future in futures.items():
             try:
                 result = future.result(timeout=35)
-                if result["acknowledged"] and action == "position":
+                if result["acknowledged"] and (action == "position" or n in takeoff_mode_targets):
+                    expected_mode = "POSCTL" if action == "position" else "TAKEOFF"
                     deadline = time.monotonic()+3
                     while time.monotonic() < deadline:
                         latest = self.registry.snapshot().get(n)
-                        if (latest and latest.mode == "POSCTL" and latest.heartbeat_at is not None
+                        if (latest and latest.mode == expected_mode and latest.heartbeat_at is not None
                                 and latest.heartbeat_at >= sent_at[n]):
                             result["state_confirmed"] = True
+                            if expected_mode == "TAKEOFF" and not latest.armed:
+                                result["mode_only"] = True
+                                result["note"] = "Đã chuyển sang mode TAKEOFF (dùng MIS_TAKEOFF_ALT); chạy arm để cất cánh"
                             break
                         time.sleep(.01)
                     else:
                         result["state_confirmed"] = False
-                        result["error"] = "ACK received but POSCTL not confirmed by a new heartbeat"
+                        result["error"] = f"ACK received but {expected_mode} not confirmed by a new heartbeat"
                 # ACK may arrive before the next heartbeat. Do not let an immediate
                 # takeoff observe the old disarmed state after a successful arm.
-                if result["acknowledged"] and action in ("arm", "disarm"):
+                if result["acknowledged"] and action in ("arm", "disarm", "kill"):
                     expected = action == "arm"
                     deadline = time.monotonic()+3
                     while time.monotonic() < deadline:

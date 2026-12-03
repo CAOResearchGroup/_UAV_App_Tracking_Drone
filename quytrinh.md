@@ -168,6 +168,20 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
   calibrate manual 1.5 2:-3,-2,0 3:-3,2,0
   ```
 
+### 2.1b. Hiệu chuẩn theo hướng thân Leader FLD (`body` — đúng [BodyFrameToNED.pdf](docs/BodyFrameToNED.pdf))
+* **Tên lệnh:** `calibrate body`
+* **Tác dụng lệnh:** Thu mẫu vị trí & yaw trong `seconds` giây (mặc định `1.5s`), dùng khoảng cách ban đầu nhập theo hướng thân Leader **Forward–Left–Down (`F, L, D`)** hoặc từ khóa hướng `left|right|front|back:DIST[:DZ]` (không cần xoay mũi về Bắc, cũng không bắt buộc mũi các drone song song; tự đổi sang NED Leader bằng $\psi_L(t_0)$ và kiểm tra sai số tái tạo). Mặc định dùng $R_F^L = I_3$ (`yaw_offset = 0`); thêm `--parallel` nếu muốn bù thêm lệch la bàn $R_z(\Delta\psi)$ khi đặt 2 mũi song song.
+* **Cấu trúc lệnh:**
+  ```text
+  calibrate body [seconds] [--parallel] <ID1:F,L,D|ID1:left|right|front|back:DIST[:DZ]> [...]
+  ```
+* **Ví dụ lệnh:**
+  ```text
+  calibrate body 1.5 3:right:2
+  calibrate body 1.5 3:0,-2,0
+  calibrate body 1.5 --parallel 3:left:2
+  ```
+
 ### 2.2. Hiệu chuẩn dùng sẵn `offset` trong cấu hình (`offset`)
 * **Tên lệnh:** `calibrate offset`
 * **Tác dụng lệnh:** Giống `calibrate manual`, nhưng lấy trực tiếp giá trị `offset` đang cấu hình của từng follower làm khoảng cách ban đầu `d_init` (phù hợp khi đặt sẵn các drone trên sân đúng theo vị trí đội hình mong muốn). Không cần GPS.
@@ -250,17 +264,20 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
   formation setup 1 2 3
   ```
 
-### 3.2. Đặt khoảng cách (offset) giữa từng Follower với Leader
-* **Tên lệnh:** `formation offset`
-* **Tác dụng lệnh:** Đặt vector độ lệch mong muốn `[N, E, D]` (mét) của follower `ID` so với leader trong hệ NED chung, chỉ chạy khi đội hình đang `idle`.
+### 3.2. Đặt khoảng cách (offset) và hệ tọa độ bám (`frame`) cho Follower
+* **Tên lệnh:** `formation frame` / `formation offset`
+* **Tác dụng lệnh:** `formation frame body` bật chế độ đội hình gắn theo thân Leader **FLD (Forward–Left–Down)** — khi Leader quay mũi (`yaw`), vị trí đặt của Follower tự xoay theo mũi Leader (`ned` giữ vector Bắc–Đông–Xuống cố định). `formation offset` đặt độ lệch mong muốn (dạng `[N, E, D]` hoặc `[F, L, D]` hoặc `left|right|front|back R [DZ]` khi đang ở `frame body`). Chỉ đổi khi đội hình đang `idle`.
 * **Cấu trúc lệnh:**
   ```text
-  formation offset <ID> <N> <E> <D>
+  formation frame <ned|body>
+  formation offset <ID> <X> <Y> <Z>
+  formation offset <ID> <left|right|front|back> <DIST> [DZ]
   ```
 * **Ví dụ lệnh:**
   ```text
-  formation offset 2 -3 -2 0
-  formation offset 3 -3 2 0
+  formation frame body
+  formation offset 3 right 2
+  formation offset 3 0 -2 0
   ```
 
 ### 3.3. Đặt thời gian đến đích mặc định cho đội hình
@@ -322,7 +339,9 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
 
 ### 4.2. Cất cánh lên độ cao mong muốn
 * **Tên lệnh:** `takeoff`
-* **Tác dụng lệnh:** Gửi lệnh `MAV_CMD_NAV_TAKEOFF` (`22`) cho drone cất cánh lên độ cao `height_m` (mặc định `3` m) so với `HOME_POSITION`. *(Lưu ý: Nếu bay trong nhà không có GPS / không có `HOME_POSITION`, hãy cất cánh bằng tay cầm RC rồi mới gửi setpoint hoặc bật `formation start`.)*
+* **Tác dụng lệnh:**
+  * Nếu drone **đã arm và có `HOME_POSITION`**: gửi lệnh `MAV_CMD_NAV_TAKEOFF` (`22`) cất cánh lên độ cao `height_m` (mặc định `3` m).
+  * Nếu drone **chưa arm** (hoặc bay trong nhà không GPS/Optical Flow chưa có `HOME_POSITION`): gửi lệnh chuyển PX4 sang mode `AUTO.TAKEOFF` (`176`, `[1, 4, 2]`), sau đó chạy `arm <TARGET>` để cất cánh lên độ cao `MIS_TAKEOFF_ALT` (giống luồng của QGroundControl). *(Lưu ý: một số firmware PX4 khi không có GPS/HOME sẽ không phát setpoint cho `AUTO.TAKEOFF` — khi đó dùng lệnh `setpoint takeoff` bên dưới.)*
 * **Cấu trúc lệnh:**
   ```text
   takeoff <TARGET> [height_m]
@@ -330,6 +349,19 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
 * **Ví dụ lệnh:**
   ```text
   takeoff all 3
+  ```
+
+### 4.2b. Cất cánh bằng Offboard cho bay trong nhà không GPS / không RC
+* **Tên lệnh:** `setpoint takeoff`
+* **Tác dụng lệnh:** Dùng chế độ `OFFBOARD` + `SET_POSITION_TARGET_LOCAL_NED` (dựa trên vị trí `LOCAL_POSITION_NED` từ Optical Flow/Rangefinder như MTF-01) để cất cánh mượt thẳng đứng lên `height_m` mét (mặc định `1.0` m) trong thời gian `time=SEC` mà **không cần GPS, `HOME_POSITION` hay tay cầm RC**. Tự động priming 1,2s → chuyển `OFFBOARD` → tự `arm` (nếu chưa arm) → nâng độ cao và giữ treo trên không để nối tiếp ngay bằng `setpoint goto` hoặc hạ cánh bằng `land`. Nếu chỉ cất cánh 1 drone khi chưa cấu hình `origin`/`frame_confirmed`, lệnh tự chạy theo hệ local của drone đó.
+* **Cấu trúc lệnh:**
+  ```text
+  setpoint takeoff <TARGET> [height_m] [time=SEC] [yaw=RAD]
+  ```
+* **Ví dụ lệnh:**
+  ```text
+  setpoint takeoff 3 1.0 time=3
+  setpoint wait 3 10
   ```
 
 ### 4.3. Tạm dừng trong script để chờ drone ổn định
@@ -375,6 +407,32 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
   ```text
   setpoint goto 1 5 0 -3 time=3
   setpoint goto 2 2 -2 -3 time=3 thrust=0.55 yaw=0
+  ```
+
+### 5.1b. Bay dịch chuyển tương đối theo hướng thân (`setpoint move`)
+* **Tên lệnh:** `setpoint move`
+* **Tác dụng lệnh:** Dịch chuyển drone đang bay `OFFBOARD` một khoảng tương đối **`[Forward, Left, Down]`** (mét) tính theo hướng mũi hiện tại (`yaw`) của chính drone đó, bắt đầu từ vị trí đang treo/đích hiện tại mà không cần tự cộng tọa độ NED tuyệt đối.
+* **Cấu trúc lệnh:**
+  ```text
+  setpoint move <TARGET> <F> <L> <D> [time=SEC] [yaw=RAD]
+  ```
+* **Ví dụ lệnh:**
+  ```text
+  setpoint move 1 0.5 0 0 time=3
+  setpoint move 1 0 0.5 0 time=3
+  ```
+
+### 5.1c. Xoay tại chỗ quanh trục Z theo tốc độ góc đều (`setpoint spin`)
+* **Tên lệnh:** `setpoint spin`
+* **Tác dụng lệnh:** Giữ nguyên vị trí đang treo `(N, E, D)` và xoay đều góc mũi `yaw` quanh trục Z tổng cộng `ANGLE_DEG` độ (dương = cùng chiều kim đồng hồ, âm = ngược chiều kim đồng hồ) trong thời gian `time=SEC` (mặc định `12°/s`, tối đa `60°/s`). Khi kết hợp với `formation frame body` trên `Leader`, `Follower` sẽ tự bay quỹ đạo tròn bán kính $R = \|\mathbf{d}_{\text{des}}\|$ quanh `Leader` với đúng tốc độ góc đó.
+* **Cấu trúc lệnh:**
+  ```text
+  setpoint spin <TARGET> <ANGLE_DEG> [time=SEC]
+  ```
+* **Ví dụ lệnh:**
+  ```text
+  setpoint spin 1 360 time=30
+  setpoint spin 1 -180 time=15
   ```
 
 ### 5.2. Gửi setpoint đồng thời tới leader và mọi follower theo đội hình offset
@@ -495,21 +553,44 @@ Mỗi lệnh được trình bày theo đúng cấu trúc:
   disarm all
   ```
 
-### 6.3. Xem đường dẫn log & Phát lại log sau chuyến bay
-* **Tên lệnh:** `log` / `replay`
-* **Tác dụng lệnh:** `log` in đường dẫn file `.jsonl` của phiên hiện tại. `run_cli.py replay` đọc lại dữ liệu log chỉ đọc mà không cần kết nối drone.
+### 6.2b. Tắt động cơ khẩn cấp trên không (Emergency Kill / Force Disarm)
+* **Tên lệnh:** `kill`
+* **Tác dụng lệnh:** Dừng ngay vòng điều khiển `setpoint` / `formation` và gửi lệnh Force Disarm chuẩn PX4/MAVLink (`MAV_CMD_COMPONENT_ARM_DISARM` `400`, `param1 = 0`, `param2 = 21196`) để **cắt 4 động cơ ngay lập tức** kể cả khi drone đang bay hoặc bị lật. *(Cảnh báo an toàn: drone sẽ rơi tự do ngay lập tức — chỉ dùng trong tình huống khẩn cấp; khi muốn hạ cánh bình thường luôn dùng `land`.)*
+* **Cấu trúc lệnh:**
+  ```text
+  kill <TARGET>
+  ```
+* **Ví dụ lệnh:**
+  ```text
+  kill 3
+  ```
+
+### 6.3. Xem đường dẫn log, Xuất file `.csv` & Phát lại log sau chuyến bay
+* **Tên lệnh:** `log` / `log export` / `run_cli.py export` / `--csv`
+* **Tác dụng lệnh:**
+  * `log`: in đường dẫn file `.jsonl` của phiên hiện tại.
+  * `log export`: xuất trực tiếp toàn bộ log của phiên hiện tại ra các file `.csv` (`telemetry_drone_<ID>.csv` gồm cột thời gian `t_sec`, tọa độ chung `common.x/y/z`, vận tốc, yaw và đủ 52 trường telemetry; `setpoints.csv`; `tracking.csv`) để mở bằng Excel, MATLAB hoặc vẽ đồ thị Python.
+  * `--csv`: thêm vào lúc mở app để tự động xuất toàn bộ phiên ra thư mục `logs/<SESSION>_csv/` ngay khi thoát.
+  * `run_cli.py export`: chuyển đổi bất kỳ file `.jsonl` đã bay trước đó sang `.csv` (có thể lọc theo ID drone `--drone` hoặc chế độ `--sparse`).
+  * `run_cli.py replay`: phát lại dữ liệu `.jsonl` chỉ đọc mà không cần kết nối drone.
 * **Cấu trúc lệnh:**
   ```text
   log
+  log export [OUT_DIR] [--sparse]
   ```
   ```sh
+  .venv/bin/python run_cli.py --sim --csv
+  .venv/bin/python run_cli.py export <PATH.jsonl> [-o OUT_DIR] [--drone ID] [--sparse] [--no-rotated]
   .venv/bin/python run_cli.py replay <PATH.jsonl> [--kind <EVENT>] [--speed <FACTOR>]
   ```
 * **Ví dụ lệnh:**
   ```text
   log
+  log export
+  log export logs/chuyen_bay_1
   ```
   ```sh
+  .venv/bin/python run_cli.py export logs/SESSION.jsonl -o logs/csv_out --drone 1 --drone 2
   .venv/bin/python run_cli.py replay logs/SESSION.jsonl --kind frame_calibrated --kind formation_state
   ```
 
@@ -595,4 +676,4 @@ quit
    land all
    quit
    ```
-*(Nếu bay trong nhà không GPS: thay `calibrate gps 1.5` bằng `calibrate manual 1.5 2:-3,-2,0 3:-3,2,0` và cất cánh bằng tay cầm RC trước khi chạy `setpoint` hoặc `formation start`.)*
+*(Nếu bay trong nhà không GPS với Optical Flow/Rangefinder và không có tay cầm RC: thay `calibrate gps 1.5` bằng `calibrate manual 1.5 ...` hoặc đặt `frame_confirmed: true` trong `config/px4.json`, và dùng `setpoint takeoff <ID> 1.0 time=3` → `setpoint wait <ID> 10` để cất cánh trực tiếp bằng `OFFBOARD`.)*

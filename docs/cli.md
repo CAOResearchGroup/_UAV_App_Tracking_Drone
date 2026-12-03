@@ -82,7 +82,10 @@ position 2,3
 land 2
 rtl 3
 disarm 2
+kill 3
 ```
+
+`kill TARGET` gửi lệnh Force Disarm (`MAV_CMD_COMPONENT_ARM_DISARM` `400`, `param1=0`, `param2=21196`) để ngắt khẩn cấp 4 động cơ ngay cả khi đang bay (đồng thời dừng `setpoint`/`formation`); drone sẽ rơi tự do nếu đang ở trên không, nên chỉ dùng trong tình huống khẩn cấp.
 
 `takeoff TARGET HEIGHT` dùng độ cao so với home, đổi thành AMSL cho `MAV_CMD_NAV_TAKEOFF`; cần có home từ autopilot. ACK accepted chỉ xác nhận autopilot chấp nhận lệnh, không xác nhận đã bay xong. Theo dõi `landed_state`, mode và vị trí thực qua `watch/status`.
 
@@ -116,7 +119,10 @@ Vòng đời: `idle → priming → switching → active`. Khi priming, máy tí
 Có thể điều khiển trực tiếp Offboard cho riêng leader, từng follower hoặc toàn bộ đội bay bằng nhóm lệnh `setpoint`:
 
 ```text
+setpoint takeoff 3 1.0 time=3
 setpoint goto 1 5 0 -3 time=4
+setpoint move 1 0.5 0 0 time=3
+setpoint spin 1 360 time=30
 setpoint goto 2 2 -2 -3 time=4 thrust=0.55
 setpoint fleet 4 0 -3 time=3 thrust=0.55 yaw=0
 setpoint thrust all 0.55
@@ -124,6 +130,10 @@ setpoint wait 10
 setpoint status
 setpoint stop
 ```
+
+- `setpoint takeoff TARGET [height_m] [time=SEC] [yaw=RAD]`: cất cánh thẳng đứng bằng `OFFBOARD` + `SET_POSITION_TARGET_LOCAL_NED` (priming 1,2s → chuyển `OFFBOARD` → tự arm nếu đang disarmed → nâng mượt lên `height_m` và giữ treo). Không cần GPS/`HOME_POSITION`/RC nên dùng được trong nhà với Optical Flow + Rangefinder. Nếu chỉ 1 drone và chưa xác nhận frame chung, tự dùng hệ local của chính drone đó.
+- `setpoint move TARGET F L D [time=SEC] [yaw=RAD]`: dịch chuyển tương đối từ vị trí hiện tại theo hướng thân **Forward–Left–Down (FLD)** của từng drone (tự xoay sang NED bằng `yaw` hiện tại).
+- `setpoint spin TARGET ANGLE_DEG [time=SEC]`: đứng yên tại vị trí đang treo và xoay đều góc `yaw` quanh trục Z `ANGLE_DEG` độ trong `SEC` giây (mặc định `12°/s`). Kết hợp với `formation frame body` để cho Follower bay quỹ đạo tròn quanh Leader.
 
 - `time=SEC`: đặt thời gian đến setpoint đích (giây). Chương trình tự nội suy quỹ đạo tuyến tính `position` + feedforward `velocity` từ vị trí hiện tại tới đích sao cho đạt đích đúng `SEC` giây (bắt đầu tính sau khi đã vào Offboard; kiểm tra không vượt `max_speed`).
 - `thrust=0..1`: gửi kèm `SET_ATTITUDE_TARGET` với `thrust` chuẩn hóa `0.0..1.0` (và quaternion yaw phẳng). Lưu ý trên PX4 thật: bộ điều khiển PX4 Offboard xử lý `SET_POSITION_TARGET_LOCAL_NED` và `SET_ATTITUDE_TARGET` ở hai tầng khác nhau (gửi đồng thời cả hai sẽ làm vòng điều khiển nhận setpoint mới nhất sau cùng); dùng riêng `setpoint thrust` khi muốn điều khiển thrust thuần túy.
@@ -137,10 +147,16 @@ Thực hiện theo mô hình biến đổi trong [Chuyển hệ toạ độ.pdf]
 calibrate offset 1.5
 calibrate gps 1.5
 calibrate manual 1.5 2:-3,-2,0 3:-3,2,0
+calibrate body 1.5 3:right:2
+calibrate body 1.5 --parallel 3:0,-2,0
 calibrate yaw 1.5
 calibrate status
+formation frame body
+formation offset 3 right 2
 formation yaw on
 ```
+
+- `calibrate body` & `formation frame body` (theo [BodyFrameToNED.pdf](BodyFrameToNED.pdf)): nhập độ lệch theo quy ước **Forward–Left–Down (FLD)** của Leader (`F` tiến trước mũi, `L` bên trái, `D` xuống dưới) hoặc từ khóa `left|right|front|back:DIST[:DZ]`. Mặc định `calibrate body` giữ `R_F^L = I_3` (`yaw_offset = 0`), thêm `--parallel` để bù thêm sai lệch la bàn khi đặt 2 mũi song song. Khi bật `formation frame body`, độ lệch đội hình xoay động theo `yaw` hiện tại của Leader.
 
 - Chương trình thu mẫu liên tục trong `1.5` giây (mặc định; cho phép `0.5..10s`), kiểm tra drone đứng yên (không quay/trôi), tính độ lệch góc hướng giữa hệ `{L}` và `{F}`: `yaw_offset = wrap(yaw_L(0) - yaw_F(0))` và vector tịnh tiến `t_{F->L}^L = p_L^L(0) + d_init^L - R_z(yaw_offset) * p_F^F(0)` rồi cập nhật `origin`, `yaw_offset` và `frame_confirmed = true`.
 - `offset`: dùng `drone.offset` trong config làm `d_init^L`; `gps`: tự tính `d_init^L` từ `GLOBAL_POSITION_INT`; `manual`: nhập tay `ID:N,E,D`; `yaw`: chỉ hiệu chuẩn `yaw_offset` mà giữ nguyên `origin`.
@@ -205,9 +221,11 @@ log
 
 `freeze` giữ heartbeat nhưng ngừng pose để kiểm tra stale state. `drop` mô phỏng mất cả chiều gửi/nhận của drone đó. Simulator có watchdog Offboard riêng khi stream dừng. Đây là mô hình động học test phần mềm, không mô phỏng khí động học, radio thực hoặc toàn bộ firmware PX4.
 
-Mỗi phiên tạo file riêng trong `logs/`, không ghi đè. Log chứa telemetry gốc, snapshot state 1 Hz, lệnh/ACK, parameter, target và sự kiện đội hình. Replay không tạo connection:
+Mỗi phiên tạo file riêng trong `logs/`, không ghi đè. Log chứa telemetry gốc, snapshot state 1 Hz, lệnh/ACK, parameter, target và sự kiện đội hình. Có thể xuất ra `.csv` (trực tiếp trong CLI bằng `log export`, tự động khi thoát bằng `--csv`, hoặc chuyển đổi file cũ bằng `export`) và phát lại chỉ đọc bằng `replay`:
 
 ```sh
+.venv/bin/python run_cli.py --sim --csv
+.venv/bin/python run_cli.py export logs/SESSION.jsonl -o logs/csv_out --drone 1
 python3 run_cli.py replay logs/SESSION.jsonl --kind vehicle_state
 python3 run_cli.py replay logs/SESSION.jsonl --kind formation_state --kind formation_stopped
 python3 run_cli.py replay logs/SESSION.jsonl --speed 2

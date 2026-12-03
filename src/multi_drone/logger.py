@@ -158,3 +158,10 @@ def replay(path: str | Path, speed: float = 0):
                 time.sleep(min(1.0, max(0, record["monotonic"] - previous) / speed))
             previous = record["monotonic"]
             yield record
+
+
+def export_csv(*args, **kwargs):
+    """Convenience wrapper delegating to multi_drone.exporter.export_csv."""
+    from .exporter import export_csv as _export_csv
+
+    return _export_csv(*args, **kwargs)

@@ -54,6 +54,17 @@ class WireTests(unittest.TestCase):
         command = parser.parse_char(data)
         self.assertEqual((command.target_system, command.target_component, command.command), (2, 1, 176))
         self.assertEqual((command.param1, command.param2, command.param3), (1., 3., 0.))
+        transport.command(3, 1, 176, MODE_PARAMS["takeoff"])
+        data, _ = peer.recvfrom(4096)
+        takeoff_cmd = parser.parse_char(data)
+        self.assertEqual((takeoff_cmd.target_system, takeoff_cmd.target_component, takeoff_cmd.command), (3, 1, 176))
+        self.assertEqual((takeoff_cmd.param1, takeoff_cmd.param2, takeoff_cmd.param3), (1., 4., 2.))
+        # Emergency kill uses Force Disarm magic number 21196 in param2.
+        transport.command(3, 1, 400, [0., 21196.])
+        data, _ = peer.recvfrom(4096)
+        kill_cmd = parser.parse_char(data)
+        self.assertEqual((kill_cmd.target_system, kill_cmd.target_component, kill_cmd.command), (3, 1, 400))
+        self.assertEqual((kill_cmd.param1, kill_cmd.param2), (0., 21196.))
         # Stream rate changes are command 511 in microseconds, addressed to one vehicle.
         for hz, message_id in ((100, 30), (50, 32), (5, 147)):
             transport.command(2, 1, 511, [float(message_id), 1e6/hz])

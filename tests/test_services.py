@@ -4,7 +4,16 @@ import unittest
 from support import FakeTransport, MemoryLog, Packet, Vec3, ready_state
 from multi_drone.commands import CommandService
 from multi_drone.config import Config
-from multi_drone.frames import FrameTransform, circular_mean, gps_relative_ned, rotate_z, wrap_angle
+from multi_drone.frames import (
+    FrameTransform,
+    circular_mean,
+    fld_to_frd,
+    fld_to_ned,
+    gps_relative_ned,
+    parse_fld_spec,
+    rotate_z,
+    wrap_angle,
+)
 from multi_drone.models import Target
 from multi_drone.parameters import ParameterService, encode_parameter, decode_parameter
 from multi_drone.safety import Safety, SafetyError
@@ -273,3 +282,39 @@ class SafetyTests(unittest.TestCase):
                                 "lon": 106.7000 + math.degrees(-2.0 / (6378137.0 * math.cos(math.radians(10.7765)))),
                                 "alt": 11.5})
         self.assertLess((rel - Vec3(-3.0, -2.0, -1.5)).norm(), 1e-3)
+
+    def test_body_frame_fld_pdf_examples_and_parser(self):
+        import math
+        # BodyFrameToNED.pdf Section 3.3 cardinal checks: d_L = R * [x_d, -y_d, z_d]^T
+        d_fld = Vec3(2.0, 1.0, -0.5)
+        self.assertEqual(fld_to_frd(d_fld), Vec3(2.0, -1.0, -0.5))
+        self.assertLess((fld_to_ned(d_fld, 0.0) - Vec3(2.0, -1.0, -0.5)).norm(), 1e-9)
+        self.assertLess((fld_to_ned(d_fld, math.pi / 2) - Vec3(1.0, 2.0, -0.5)).norm(), 1e-9)
+        self.assertLess((fld_to_ned(d_fld, math.pi) - Vec3(-2.0, 1.0, -0.5)).norm(), 1e-9)
+        self.assertLess((fld_to_ned(d_fld, -math.pi / 2) - Vec3(-1.0, -2.0, -0.5)).norm(), 1e-9)
+
+        # BodyFrameToNED.pdf Section 5.1 exact calibration example
+        d_init_ned = fld_to_ned(Vec3(0.0, 2.0, 0.0), math.pi / 2)
+        self.assertLess((d_init_ned - Vec3(2.0, 0.0, 0.0)).norm(), 1e-9)
+        tf_cal = FrameTransform.from_calibration(Vec3(10.0, 5.0, -3.0), Vec3(0.5, -0.3, 0.1), d_init_ned, 0.0)
+        self.assertLess((tf_cal.translation - Vec3(11.5, 5.3, -3.1)).norm(), 1e-9)
+
+        # BodyFrameToNED.pdf Section 5.2 exact flight setpoint example
+        p_l = Vec3(10.0, 5.0, -3.0)
+        d_l = fld_to_ned(Vec3(2.0, 1.0, 1.0), math.pi / 2)
+        self.assertLess((d_l - Vec3(1.0, 2.0, 1.0)).norm(), 1e-9)
+        p_f_des_common = p_l + d_l
+        self.assertLess((p_f_des_common - Vec3(11.0, 7.0, -2.0)).norm(), 1e-9)
+        tf_fly = FrameTransform(translation=Vec3(10.6, 4.7, -2.8), yaw_offset=0.0)
+        self.assertLess((tf_fly.to_local_position(p_f_des_common) - Vec3(0.4, 2.3, 0.8)).norm(), 1e-9)
+
+        # FLD parser checks
+        self.assertEqual(parse_fld_spec("0,2,0"), Vec3(0.0, 2.0, 0.0))
+        self.assertEqual(parse_fld_spec("left:2"), Vec3(0.0, 2.0, 0.0))
+        self.assertEqual(parse_fld_spec("right:2"), Vec3(0.0, -2.0, 0.0))
+        self.assertEqual(parse_fld_spec("front:1.5"), Vec3(1.5, 0.0, 0.0))
+        self.assertEqual(parse_fld_spec("back:2:-0.5"), Vec3(-2.0, 0.0, -0.5))
+        for bad in ("left:0", "left:-2", "up:2", "left:1:2:3", "1,2"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_fld_spec(bad)

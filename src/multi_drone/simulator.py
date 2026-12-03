@@ -111,6 +111,11 @@ class SimTransport(Transport):
                     drone.yaw = wrap_angle(drone.target.yaw)
                 if drone.target.position is None and drone.target.velocity is None and drone.position.z > 0:
                     drone.position = Vec3(drone.position.x, drone.position.y, 0.0)
+                if drone.mode == "OFFBOARD":
+                    if drone.landed in (1, 3) and drone.position.z <= -0.3:
+                        drone.landed = 2
+                    elif drone.landed == 1 and drone.position.z < -0.05:
+                        drone.landed = 3
                 if drone.mode == "TAKEOFF" and (drone.target.position-drone.position).norm() < 0.05:
                     drone.mode, drone.target, drone.landed = "HOLD", None, 2
                 if drone.mode in ("LAND", "RTL") and drone.position.z >= -0.05:
@@ -173,6 +178,16 @@ class SimTransport(Transport):
             if result == 0:
                 if command == 400:
                     drone.armed = bool(params[0])
+                    if not drone.armed:
+                        drone.target = None
+                        drone.velocity = Vec3(0, 0, 0)
+                        if len(params) > 1 and params[1] == 21196.:
+                            drone.mode = "HOLD"
+                            drone.position = Vec3(drone.position.x, drone.position.y, 0.0)
+                            drone.landed = 1
+                    elif drone.mode == "TAKEOFF" and drone.landed == 1:
+                        drone.landed = 3
+                        drone.target = Target(system_id, Vec3(drone.position.x, drone.position.y, -2.5))
                 elif command == 22:
                     if not drone.armed:
                         result = 2
@@ -182,10 +197,17 @@ class SimTransport(Transport):
                 elif command == 176:
                     name = next((n for n, p in MODE_PARAMS.items() if params[:3] == p), None)
                     if name == "offboard":
-                        if not drone.armed or drone.stream_started is None or now-drone.stream_started < 1 or now-drone.last_setpoint > 0.4:
+                        if drone.stream_started is None or now-drone.stream_started < 1 or now-drone.last_setpoint > 0.4:
                             result = 2
                         else:
                             drone.mode = "OFFBOARD"
+                    elif name == "takeoff":
+                        drone.mode = "TAKEOFF"
+                        if drone.armed and drone.landed == 1:
+                            drone.landed = 3
+                            drone.target = Target(system_id, Vec3(drone.position.x, drone.position.y, -2.5))
+                        else:
+                            drone.target = None
                     elif name == "hold":
                         drone.mode, drone.target = "HOLD", None
                     elif name == "position":

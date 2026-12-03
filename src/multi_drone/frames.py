@@ -46,6 +46,43 @@ def rotate_z(vec: Vec3, angle: float) -> Vec3:
     return Vec3(c * vec.x - s * vec.y, s * vec.x + c * vec.y, vec.z)
 
 
+def fld_to_frd(vec: Vec3) -> Vec3:
+    """Convert Forward-Left-Down (FLD) body offset to PX4 Forward-Right-Down (FRD)."""
+    return Vec3(vec.x, -vec.y, vec.z)
+
+
+def fld_to_ned(vec: Vec3, yaw_rad: float) -> Vec3:
+    """Rotate Leader FLD body offset to Leader NED using Leader yaw (radians)."""
+    return rotate_z(fld_to_frd(vec), yaw_rad)
+
+
+def parse_fld_spec(spec: str) -> Vec3:
+    """Parse 'F,L,D' or 'left|right|front|forward|back|behind:DIST[:DZ]' into FLD Vec3."""
+    if ":" in spec:
+        parts = spec.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(f"Expected DIR:DIST[:DZ] or F,L,D, got {spec!r}")
+        direction = parts[0].strip().lower()
+        dist = float(parts[1])
+        if not math.isfinite(dist) or dist <= 0:
+            raise ValueError(f"Distance must be finite and > 0, got {parts[1]!r}")
+        dz = float(parts[2]) if len(parts) == 3 else 0.0
+        if not math.isfinite(dz):
+            raise ValueError(f"Vertical offset DZ must be finite, got {parts[2]!r}")
+        mapping = {
+            "left": Vec3(0.0, dist, dz),
+            "right": Vec3(0.0, -dist, dz),
+            "front": Vec3(dist, 0.0, dz),
+            "forward": Vec3(dist, 0.0, dz),
+            "back": Vec3(-dist, 0.0, dz),
+            "behind": Vec3(-dist, 0.0, dz),
+        }
+        if direction not in mapping:
+            raise ValueError(f"Unknown direction {direction!r}; use left, right, front, or back")
+        return mapping[direction]
+    return Vec3.parse([float(v) for v in spec.split(",")])
+
+
 def gps_relative_ned(leader_gps: dict, follower_gps: dict) -> Vec3:
     """Compute relative NED vector (follower - leader) in meters from lat/lon/alt."""
     lat_l = float(leader_gps["lat"])
@@ -112,9 +149,9 @@ class FrameTransform:
 
 
 class FrameCalibrator:
-    """Pre-takeoff parallel-heading yaw and NED origin calibration over a 1-2s stationary window."""
+    """Pre-takeoff yaw and NED origin calibration over a stationary window."""
 
-    MODES = ("offset", "gps", "manual", "yaw")
+    MODES = ("offset", "gps", "manual", "body", "yaw")
 
     def __init__(self, config, registry, logger):
         self.config = config
@@ -129,6 +166,8 @@ class FrameCalibrator:
         duration: float = 1.5,
         d_init: dict[int, Vec3] | None = None,
         ids: list[int] | None = None,
+        leader_id: int | None = None,
+        align_yaw: bool | None = None,
         max_yaw_std_deg: float = 5.0,
         max_pos_dev_m: float = 0.25,
     ) -> dict:
@@ -136,25 +175,30 @@ class FrameCalibrator:
             raise ValueError(f"Unsupported calibration mode {mode!r}; use {', '.join(self.MODES)}")
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0.5 <= duration <= 10.0:
             raise ValueError("Calibration duration must be between 0.5 and 10.0 seconds")
+        if align_yaw is not None and type(align_yaw) is not bool:
+            raise ValueError("align_yaw must be a bool or None")
+        use_align_yaw = (mode != "body") if align_yaw is None else align_yaw
 
-        leader_id = self.config.leader_id
-        configured_followers = [d.system_id for d in self.config.followers]
+        leader_id = self.config.leader_id if leader_id is None else leader_id
+        self.config.drone(leader_id)
+        valid_followers = [d.system_id for d in self.config.drones if d.system_id != leader_id]
         if ids is None:
-            follower_ids = list(configured_followers)
+            if mode in ("manual", "body") and d_init:
+                follower_ids = list(d_init.keys())
+            else:
+                follower_ids = [d.system_id for d in self.config.followers if d.system_id != leader_id]
         else:
             follower_ids = list(ids)
-            if not follower_ids or len(follower_ids) != len(set(follower_ids)):
-                raise ValueError("Calibration follower IDs must be non-empty and distinct")
-            for n in follower_ids:
-                if n == leader_id or n not in configured_followers:
-                    raise ValueError(f"Drone {n} is not a configured follower")
-        if not follower_ids:
-            raise ValueError("At least one follower is required for calibration")
+        if not follower_ids or len(follower_ids) != len(set(follower_ids)):
+            raise ValueError("Calibration follower IDs must be non-empty and distinct")
+        for n in follower_ids:
+            if n == leader_id or n not in valid_followers:
+                raise ValueError(f"Drone {n} is not a configured follower")
 
-        if mode == "manual":
+        if mode in ("manual", "body"):
             if not d_init or any(n not in d_init for n in follower_ids):
                 missing = [n for n in follower_ids if not d_init or n not in d_init]
-                raise ValueError(f"Manual calibration requires d_init for follower(s): {missing}")
+                raise ValueError(f"{mode.capitalize()} calibration requires d_init for follower(s): {missing}")
 
         all_ids = [leader_id, *follower_ids]
         yaw_samples: dict[int, list[float]] = {n: [] for n in all_ids}
@@ -227,43 +271,57 @@ class FrameCalibrator:
                     "alt": sum(g["alt"] for g in gps_samples[n]) / gcount,
                 }
 
-        computed: dict[int, tuple[float, Vec3 | None, Vec3 | None]] = {}
+        computed: dict[int, tuple[float, Vec3 | None, Vec3 | None, Vec3 | None, float | None]] = {}
         for n in follower_ids:
-            delta_psi = wrap_angle(mean_yaw[leader_id] - mean_yaw[n])
+            delta_psi = wrap_angle(mean_yaw[leader_id] - mean_yaw[n]) if use_align_yaw else 0.0
             if mode == "yaw":
-                computed[n] = (delta_psi, None, None)
+                computed[n] = (delta_psi, None, None, None, None)
             else:
-                if mode == "manual":
+                d_init_fld = None
+                if mode == "body":
+                    d_init_fld = d_init[n]
+                    d_init_n = fld_to_ned(d_init_fld, mean_yaw[leader_id])
+                elif mode == "manual":
                     d_init_n = d_init[n]
                 elif mode == "gps":
                     d_init_n = gps_relative_ned(mean_gps[leader_id], mean_gps[n])
                 else:
                     d_init_n = self.config.drone(n).offset
                 tf = FrameTransform.from_calibration(mean_pos[leader_id], mean_pos[n], d_init_n, delta_psi)
-                computed[n] = (delta_psi, tf.translation, d_init_n)
+                live_d = tf.to_common_position(states[n].position) - states[leader_id].position
+                verify_err = (live_d - d_init_n).norm()
+                if verify_err > max_pos_dev_m:
+                    raise SafetyError(
+                        f"Drone {n}: calibration verification error too high ({verify_err:.2f} m > {max_pos_dev_m:.2f} m)"
+                    )
+                computed[n] = (delta_psi, tf.translation, d_init_n, d_init_fld, verify_err)
 
         leader_drone = self.config.drone(leader_id)
         leader_drone.yaw_offset = 0.0
         if mode != "yaw":
             leader_drone.origin = Vec3(0.0, 0.0, 0.0)
-        for n, (delta_psi, translation, _) in computed.items():
+        for n, (delta_psi, translation, _, _, _) in computed.items():
             drone = self.config.drone(n)
             drone.yaw_offset = delta_psi
             if mode != "yaw":
                 drone.origin = translation
-        if mode != "yaw" and all(d.origin is not None for d in self.config.drones):
+        if mode != "yaw" and all(self.config.drone(n).origin is not None for n in all_ids):
             self.config.frame_confirmed = True
 
         drone_report = {}
         for n in all_ids:
             drone = self.config.drone(n)
             d_init_val = computed[n][2] if n in computed else None
+            d_init_fld_val = computed[n][3] if n in computed else None
+            verify_err_val = computed[n][4] if n in computed else None
             drone_report[str(n)] = {
                 "role": drone.role,
                 "yaw_offset_rad": drone.yaw_offset,
                 "yaw_offset_deg": math.degrees(drone.yaw_offset),
                 "origin": list(drone.origin) if drone.origin is not None else None,
                 "d_init": list(d_init_val) if d_init_val is not None else None,
+                "d_init_fld": list(d_init_fld_val) if d_init_fld_val is not None else None,
+                "verification_error_m": verify_err_val,
                 "mean_local_pos": list(mean_pos[n]) if n in mean_pos else None,
                 "mean_local_yaw_deg": math.degrees(mean_yaw[n]),
                 "yaw_samples": len(yaw_samples[n]),
@@ -276,6 +334,7 @@ class FrameCalibrator:
             "mode": mode,
             "duration": float(duration),
             "leader_id": leader_id,
+            "align_yaw": use_align_yaw,
             "frame_confirmed": self.config.frame_confirmed,
             "drones": drone_report,
         }

@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 
 
-MODE_PARAMS = {"position": [1., 3., 0.], "hold": [1., 4., 3.], "offboard": [1., 6., 0.], "land": [1., 4., 6.], "rtl": [1., 4., 5.]}
+MODE_PARAMS = {"position": [1., 3., 0.], "takeoff": [1., 4., 2.], "hold": [1., 4., 3.], "offboard": [1., 6., 0.], "land": [1., 4., 6.], "rtl": [1., 4., 5.]}
 RESULT_NAMES = {0: "ACCEPTED", 1: "TEMPORARILY_REJECTED", 2: "DENIED", 3: "UNSUPPORTED",
                 4: "FAILED", 5: "IN_PROGRESS", 6: "CANCELLED", 7: "COMMAND_LONG_ONLY",
                 8: "COMMAND_INT_ONLY", 9: "COMMAND_UNSUPPORTED_MAV_FRAME"}
@@ -33,11 +33,15 @@ class CommandService:
         self.lock = threading.RLock()
         self.pending: dict[tuple[int, int, int], Pending] = {}
 
-    def send(self, system_id, component_id, command, params, action="command", timeout=3) -> Future:
+    def send(self, system_id, component_id, command, params, action="command", timeout=3, replace=False) -> Future:
         key = (system_id, component_id, command)
         with self.lock:
             if key in self.pending:
-                raise RuntimeError(f"Command {command} already pending for drone {system_id}")
+                if not replace:
+                    raise RuntimeError(f"Command {command} already pending for drone {system_id}")
+                old = self.pending.pop(key)
+                if not old.future.done():
+                    old.future.set_exception(RuntimeError(f"Command {command} superseded by {action}"))
             now = time.monotonic()
             future = Future()
             pending = Pending(uuid.uuid4().hex, future, now+timeout, now+30, action)

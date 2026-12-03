@@ -6,7 +6,7 @@ import time
 from dataclasses import asdict
 
 from .commands import MODE_PARAMS
-from .frames import FrameTransform, wrap_angle
+from .frames import FrameTransform, fld_to_ned, wrap_angle
 from .models import Target, Vec3
 from .safety import SafetyError
 
@@ -28,6 +28,7 @@ class Coordinator:
         self.iterations = 0
         self.arrival_time: float | None = None
         self.match_leader_yaw: bool = False
+        self.offset_frame: str = "ned"
         self._trajectories: dict[int, tuple[Vec3, Vec3, float, float]] = {}
 
     def configure(self, leader_id, follower_ids):
@@ -59,6 +60,13 @@ class Coordinator:
             if type(enabled) is not bool:
                 raise ValueError("match_leader_yaw must be a bool")
             self.match_leader_yaw = enabled
+
+    def set_offset_frame(self, frame: str):
+        with self.lock:
+            self.require_idle()
+            if frame not in ("ned", "body"):
+                raise ValueError("offset_frame must be 'ned' or 'body'")
+            self.offset_frame = frame
 
     def start(self):
         with self.lock:
@@ -94,6 +102,16 @@ class Coordinator:
                 if self.phase == "active":
                     if any(states[n].mode != "OFFBOARD" for n in self.follower_ids):
                         raise SafetyError("Follower left OFFBOARD; operator/autopilot takeover")
+                    if self.offset_frame == "body":
+                        leader_state = states[self.leader_id]
+                        if (
+                            leader_state.yaw is None
+                            or leader_state.attitude_at is None
+                            or now - leader_state.attitude_at > self.config.state_timeout
+                        ):
+                            raise SafetyError(
+                                f"Drone {self.leader_id}: stale/missing attitude yaw for body-frame formation"
+                            )
                     context = self._context(states, dt, now)
                     desired = self.runner.step(context, self.config.algorithm_timeout)
                     self.safety.targets(desired, states, self.leader_id, dt)
@@ -130,8 +148,17 @@ class Coordinator:
             return {"id": n, "position": list(self.safety.common_position(state)),
                     "velocity": list(velocity) if velocity is not None else None,
                     "yaw": yaw, "state_age": now-state.position_at}
-        return {"dt": dt, "elapsed": now-self.started, "leader": describe(self.leader_id),
-                "followers": [{**describe(n), "offset": list(self.config.drone(n).offset)} for n in self.follower_ids]}
+        leader_desc = describe(self.leader_id)
+        followers = []
+        for n in self.follower_ids:
+            raw_offset = self.config.drone(n).offset
+            if self.offset_frame == "body":
+                effective_offset = fld_to_ned(raw_offset, leader_desc["yaw"])
+                followers.append({**describe(n), "offset": list(effective_offset), "offset_fld": list(raw_offset)})
+            else:
+                followers.append({**describe(n), "offset": list(raw_offset)})
+        return {"dt": dt, "elapsed": now-self.started, "offset_frame": self.offset_frame,
+                "leader": leader_desc, "followers": followers}
 
     def _slew(self, desired, states, dt, now=None):
         now = time.monotonic() if now is None else now
@@ -214,4 +241,5 @@ class Coordinator:
                     errors[str(n)] = {"xyz": list(error), "norm": error.norm(), "state_age": state.age(state.position_at, now)}
             return {"phase": self.phase, "reason": self.reason, "leader": self.leader_id, "followers": self.follower_ids,
                     "algorithm": self.runner.path or "builtin-offset", "iterations": self.iterations,
-                    "arrival_time": self.arrival_time, "match_leader_yaw": self.match_leader_yaw, "tracking_error": errors}
+                    "arrival_time": self.arrival_time, "match_leader_yaw": self.match_leader_yaw,
+                    "offset_frame": self.offset_frame, "tracking_error": errors}
